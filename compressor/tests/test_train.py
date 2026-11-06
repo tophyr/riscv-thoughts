@@ -739,3 +739,30 @@ def test_vp_assignment_is_exact_by_enumeration_and_greedy_past_four():
         slot, total = vp_assignment(cost, torch.ones(5, K))
         assert torch.equal(slot, perm.expand(5, -1)), K
         assert torch.allclose(total, torch.full((5,), 0.01 * K))
+
+
+def test_the_behaviour_anchor_is_a_function_of_the_behaviour():
+    """Φ, untrained, gives equivalent chunks one point and inequivalent ones
+    different points: its inputs are the register file at shared states,
+    pooled over every placement of the inputs, so a rename, a commutative
+    swap and a respelling present it the same set."""
+    from compressor.model import BehaviourAnchor
+    from datagen.compare import N_WITNESS
+    I = Instruction
+    same = [([I('ADD', 3, 1, 2)], [I('ADD', 9, 2, 1)]),
+            ([I('SUB', 3, 1, 2)], [I('SUB', 3, 2, 1)]),
+            ([I('ADDI', 5, 6, 0)], [I('ORI', 5, 6, 0)]),
+            ([I('ADD', 4, 3, 3), I('ADD', 4, 4, 4)], [I('SLLI', 4, 3, 2)]),
+            ([I('ANDI', 4, 3, 255), I('ANDI', 4, 4, 15)], [I('ANDI', 4, 3, 15)])]
+    differ = [([I('ADD', 3, 1, 2)], [I('SUB', 3, 1, 2)]),
+              ([I('ADDI', 5, 6, 1)], [I('ADDI', 5, 6, 2)]),
+              ([I('ADDI', 5, 5, 1)], [I('ADDI', 6, 5, 1)])]
+    torch.manual_seed(0)
+    phi = BehaviourAnchor(64, N_WITNESS)
+    for pairs, equal in ((same, True), (differ, False)):
+        f = _rf_batch([c for p in pairs for c in p], 2)
+        with torch.no_grad():
+            a = phi(f[0], f[3], f[7])
+        for k in range(len(pairs)):
+            d = float((a[2 * k] - a[2 * k + 1]).norm() / a[2 * k].norm())
+            assert (d < 1e-5) == equal, (pairs[k], d)

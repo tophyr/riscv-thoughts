@@ -36,6 +36,7 @@ import torch.nn.functional as F
 from emulator import R_TYPE, I_TYPE, B_TYPE, LOAD_TYPE, STORE_TYPE
 from tokenizer import REG_TOKEN_LO, REG_TOKEN_HI
 from datagen import N_REGS, MAX_INPUT_SLOTS, MAX_OUTPUT_SLOTS
+from datagen.compare import N_WITNESS
 from datagen.signature import WL_ROUNDS
 
 
@@ -476,6 +477,43 @@ class VPHead(nn.Module):
         return self.out(self.hidden(self.inp(x)))
 
 
+class BehaviourAnchor(nn.Module):
+    """Φ: a chunk's behaviour -> a point in essence space, the target the
+    essence is pulled to (`anchor_loss`). The behaviour is the register file
+    after the chunk at the shared witness states under every placement of its
+    canonical inputs (`datagen.batch.Batch.rf_*`): per placement, each input
+    position's final column and the set of written-only columns. Placements
+    are pooled as a set, so relabelling the inputs leaves Φ unchanged, and
+    equivalent chunks share one target whether or not a batch pairs them."""
+
+    def __init__(self, d_out, n_witness, max_positions=16, hidden=512):
+        super().__init__()
+        self.col = nn.Linear(n_witness * _VP_VALUE_BITS, hidden)
+        self.pos_emb = nn.Parameter(torch.randn(max_positions, hidden) * 0.02)
+        self.wo_emb = nn.Parameter(torch.randn(hidden) * 0.02)
+        self.place = nn.Sequential(nn.ReLU(), nn.Linear(hidden, 2 * hidden), nn.ReLU(),
+                                   nn.Linear(2 * hidden, 2 * hidden))
+        self.out = nn.Sequential(nn.ReLU(), nn.Linear(2 * hidden, 2 * hidden), nn.ReLU(),
+                                 nn.Linear(2 * hidden, d_out))
+        self.register_buffer('shifts', torch.arange(_VP_VALUE_BITS), persistent=False)
+
+    def _cols(self, v):
+        """(..., W) int32 columns -> (..., hidden) from their ±1 bits."""
+        b = ((v.unsqueeze(-1) >> self.shifts) & 1).to(self.col.weight.dtype)
+        return self.col((2.0 * b - 1.0).flatten(-2))
+
+    def forward(self, pos, wo, n_wo):
+        """pos (B,S,P,W), wo (B,S,K,W) int32, n_wo (B,) -> (B, d_out)."""
+        P, K = pos.shape[2], wo.shape[2]
+        hp = self._cols(pos) + self.pos_emb[:P]                       # (B,S,P,h)
+        real = (torch.arange(K, device=wo.device) < n_wo.unsqueeze(1)).to(hp.dtype)
+        hw = ((self._cols(wo) + self.wo_emb) * real[:, None, :, None]).sum(2)
+        # Positions are summed after each column carries its position's
+        # embedding: a position's input is that position's witness column.
+        per = self.place(hp.sum(2) + hw)                              # (B,S,2h)
+        return self.out(per.mean(1))
+
+
 _IN_SCORE_HIDDEN = 256
 _VP_HIDDEN = 1024
 _VP_HEAD_DEPTH = 3     # vp_head hidden layers: T1's depth, the smallest that
@@ -539,6 +577,7 @@ class Compressor(nn.Module):
         vp_inputs = MAX_INPUT_SLOTS * (_VP_VALUE_BITS + 1 + _COLOUR_DIM)
         self.vp_head = VPHead(d_out + vp_inputs, MAX_OUTPUT_SLOTS * (_VP_VALUE_BITS + 1),
                               vp_head_depth)
+        self.anchor = BehaviourAnchor(d_out, N_WITNESS)
 
     def encode_state(self, content_seq, in0, in1, out, active):
         """content_seq (B, K, d_content), wiring (B, K) long, active (B, K)
@@ -551,7 +590,7 @@ class Compressor(nn.Module):
 
 
 # Compressor head/loss interface that T1Compressor delegates to its compressor.
-_COMPRESSOR_HEADS = ('live_in_head', 'live_out_head', 'in_score_head',
+_COMPRESSOR_HEADS = ('live_in_head', 'live_out_head', 'in_score_head', 'anchor',
                      'out_score_head', 'pc_writes_head', 'vp_head')
 
 

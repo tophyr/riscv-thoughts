@@ -154,7 +154,7 @@ _CATEGORY_OPS = {
 }
 
 _CONFIG_EXTRA_KEYS = {'invalidity', 'exclude_x0_dest', 'chain', 'partners',
-                      'aim'}
+                      'aim', 'degenerate'}
 _AIM_KEYS = {'fraction'}
 _PARTNERS_KEYS = {'rate', 'rewrites', 'mined'}
 _CHAIN_KEYS = {'rate'}
@@ -175,6 +175,9 @@ def validate_distribution(dist):
               each mined fresh and drawn at most `reuse` times from a rolling
               pool, renamed per draw (`datagen.mine.sample_pooled_pair`), no
               opcode of `exclude` in it.
+    Optional: 'degenerate' sub-dict {'rate': float}: the fraction of
+              instructions given one degenerate operand
+              (`degenerate_operands`).
     Optional: 'aim' sub-dict {'fraction': float}: the fraction of each
               row's anchor states aimed at its boundaries (`datagen.aim`).
     """
@@ -218,6 +221,12 @@ def validate_distribution(dist):
                 raise ValueError(f"partners.mined.reuse must be >= 1, got {mi['reuse']}")
             if not 0 <= mi.get('fraction', 1.0) <= 1:
                 raise ValueError(f"partners.mined.fraction must be in [0,1], got {mi['fraction']}")
+    if 'degenerate' in dist:
+        dg = dist['degenerate']
+        if not isinstance(dg, dict) or set(dg) - {'rate'}:
+            raise ValueError("'degenerate' must be {'rate': float}")
+        if not 0 <= dg.get('rate', 0.0) <= 1:
+            raise ValueError(f"degenerate.rate must be in [0,1], got {dg['rate']}")
     if 'aim' in dist:
         am = dist['aim']
         if not isinstance(am, dict):
@@ -907,6 +916,41 @@ def length_cap(n):
 def either(*rules):
     """Terminate when ANY of the given rules fires."""
     return _Either(*rules)
+
+
+_DEGENERATE_IMMS = (0, 1, -1)
+_DEGENERATE_SHAMTS = (0, 1, 31)
+
+
+def degenerate_operands(instr, rng):
+    """`instr` with one operand set to a degenerate value: an immediate of 0
+    or ±1 (a shift amount of 0, 1 or 31), an x0 source, a register read
+    twice, or the destination made a source. Equivalent spellings live at
+    these operands, and a uniform draw reaches them rarely; the edit names
+    no equivalence, so a row shows a spelling, never a pair."""
+    op, a = instr.opcode, list(instr.args)
+    edits = []
+    if op in R_TYPE:
+        edits += ['alias', 'x0_rs1', 'x0_rs2']
+    elif op in I_TYPE:
+        edits += ['imm', 'x0_rs1']
+    else:
+        return instr
+    if a[1] != 0:
+        edits.append('in_place')
+    e = edits[int(rng.integers(len(edits)))]
+    if e == 'alias':
+        a[2] = a[1]
+    elif e == 'x0_rs1':
+        a[1] = 0
+    elif e == 'x0_rs2':
+        a[2] = 0
+    elif e == 'in_place':
+        a[0] = a[1]
+    else:
+        pool = _DEGENERATE_SHAMTS if op in _SHIFT_I_OPS else _DEGENERATE_IMMS
+        a[2] = int(pool[int(rng.integers(len(pool)))])
+    return Instruction(op, *a)
 
 
 def chain_group(group, rng):

@@ -2,7 +2,7 @@
   "R_ALU": 0.55,
   "I_ALU": 0.45,
   "exclude_x0_dest": true,
-  "partners": {
+  "degenerate": {
     "rate": 0.25
   },
   "aim": {

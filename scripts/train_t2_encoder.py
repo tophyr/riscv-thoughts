@@ -12,7 +12,7 @@ Usage (scripts/run_t2.sh is the canonical launcher):
     python -m datagen --rule cap=2 --batch-size 384 --n-states 8 \\
         --config configs/instr_alu_writers_chain010_rewrites050_aim050.json \\
         --count 1000000 \\
-      | train_t2_encoder.py --t1-model runs/t1_setvp_500k/encoder.pt \\
+      | train_t2_encoder.py --t1-model runs/t1_anchor_degen_500k/encoder.pt \\
         --d-out 512 --op-cell-depth 4 --vp-head-depth 12 --n-pool-heads 16 \\
         --distance-weight 1.0 --n-steps 1000000 --out-dir "$OUT"
 """
@@ -78,6 +78,10 @@ def main():
                         "output's value from the essence, the output's "
                         "pointer and its inputs' values. The anchor states "
                         'ride in each batch.')
+    p.add_argument('--anchor-weight', type=float, default=0.0,
+                   help='squared chord between each row\'s essence and the '
+                        'behaviour anchor: a learned function of its register '
+                        'file at the witness states, pooled over placements.')
     p.add_argument('--distance-weight', type=float, default=0.0,
                    help='MSE between every two rows\' essence distance and '
                         'their behavioral distance at shared witness states, '
@@ -127,6 +131,7 @@ def main():
         value_predict_weight=args.value_predict_weight,
         vp_smooth_weight=args.vp_smooth_weight,
         distance_weight=args.distance_weight,
+        anchor_weight=args.anchor_weight,
         t2_checkpoint=args.resume,
         t2_route=args.route,
         device=device,

@@ -35,7 +35,7 @@ from .compare import (
     n_positions, placements, precompute_chunk,
 )
 from .generate import (
-    chain_group, collect_groups, random_instruction,
+    chain_group, collect_groups, degenerate_operands, random_instruction,
 )
 
 
@@ -668,7 +668,7 @@ def _yield_random_instructions(rng, opcode_table=None, dest_regs=None):
 
 
 def generate_chunks(rule, rng, *, opcode_table=None, dest_regs=None,
-                    chain_rate=0.0):
+                    chain_rate=0.0, degenerate_rate=0.0):
     """Yield Chunk objects (all valid) from a random-instruction stream
     grouped by `rule`.
 
@@ -676,10 +676,14 @@ def generate_chunks(rule, rng, *, opcode_table=None, dest_regs=None,
     instruction reads its predecessor's result (`chain_group`), raising the
     density of dataflow-composed chunks above the ~4.7% a uniform register
     draw gives. Opcodes are untouched, so the config's opcode distribution
-    holds either way.
+    holds either way. degenerate_rate gives that fraction of instructions
+    one degenerate operand (`degenerate_operands`).
     """
     instr_iter = _yield_random_instructions(rng, opcode_table=opcode_table,
                                             dest_regs=dest_regs)
+    if degenerate_rate > 0:
+        instr_iter = (degenerate_operands(i, rng) if rng.random() < degenerate_rate else i
+                      for i in instr_iter)
     for group in collect_groups(instr_iter, rule):
         if chain_rate > 0 and rng.random() < chain_rate:
             group = chain_group(group, rng)

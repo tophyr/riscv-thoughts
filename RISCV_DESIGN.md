@@ -122,7 +122,8 @@ analogous to cross-lingual translation in the natural language setting.
 The compressor should map all equivalent sequences to the same point. The
 first three leave the chunk's live dataflow graph unchanged, so the encoder
 collapses them by construction (see "GVN: the invariant essence is the
-value-number"); the next four are trained as partner pairs (see "Collapse");
+value-number"); the next four are trained by the collapse objective, which
+the behaviour anchor gives one target per function (see "Collapse");
 memory ops are out of scope.
 
 ### Near-equivalence pairs (controlled distance)
@@ -637,9 +638,10 @@ written-only registers' distance from their old values, measured at the
 canonical placement only. `probes/target_vs_ideal.py` measures the target
 against d\* (EXPERIMENT_LOG, "The register frame", finding 52).
 
-Equivalent pairs are rare in a naturally drawn batch, so a fraction of each
-batch is **partner pairs**: two different spellings of one function on the
-same registers. For single instructions they come from a curated list of
+Equivalent pairs are rare in a naturally drawn batch, so the pairwise term
+alone needs a fraction of each batch to be **partner pairs**: two different
+spellings of one function on the same registers; the behaviour anchor (below)
+needs none, and the T1 is trained without them. For single instructions they come from a curated list of
 single-instruction equivalence classes (`MANIFEST`), merged into groups by the
 function computed
 (`datagen.generate.PARTNER_GROUPS`); for chunks, each pair is one rewrite —
@@ -661,6 +663,39 @@ collapses only partly (EXPERIMENT_LOG, "The register frame", findings 47–50).
 The term sits on the essence, where the requirement is stated;
 its gradient reaches the op-cell through the pool, which is pushed to fold a
 computation wherever that is the only way two essences can meet.
+
+**The behaviour anchor: an absolute target with no pairing.** A pairwise term
+pulls together only the equivalent pairs a batch holds, so collapse reaches
+the families the pairs are drawn from and no further (EXPERIMENT_LOG, "The
+register frame", findings 53 and 56). Each essence is therefore also pulled
+to Φ(its behaviour), by the squared chord between the two unit vectors
+(`anchor_loss`). Φ is a learned network (`BehaviourAnchor`,
+`compressor/model.py`) reading exactly what the distance target reads: the
+register file after the chunk at the witness states, under every placement
+of the canonical inputs. Per placement it encodes each input position's
+final column, with that position's embedding, and the set of written-only
+columns; the placements are averaged as a set. Two chunks with one register
+function present the same set, so Φ gives them one point by construction,
+whatever their spelling and whether or not a batch pairs them
+(`test_the_behaviour_anchor_is_a_function_of_the_behaviour`). The placement
+is learned, not chosen: Φ and the encoder agree on a code, and value
+prediction keeps that code lossless. The distance term stays beside it to
+grade the space between points.
+
+The anchor constrains only spellings training shows. A uniform draw rarely
+makes the operands equivalent spellings live at — a zero or ±1 immediate, a
+shift of 0, 1 or 31, an x0 source, an operand read twice, a destination that
+is a source — so the corpus gives a fraction of instructions one such operand
+as unpaired rows (`degenerate`, `datagen.generate.degenerate_operands`),
+naming no equivalence (EXPERIMENT_LOG, "The behaviour anchor", finding 64).
+
+An instruction described as a linear operator on a learned value embedding
+would make composition a matrix product and carry folds to pairs never
+shown, but no compact embedding makes the ALU linear: addition is linear on
+Fourier phases and bitwise operations on bits, and only the whole
+2³²-dimensional function space is closed under both (findings 62 and 63).
+The anchor keeps the property that mattered, a description fixed by the
+function, without the linearity.
 
 A same-or-different objective cannot state the grading. InfoNCE pulls each row
 toward its equivalents and pushes it from everything else with no notion of

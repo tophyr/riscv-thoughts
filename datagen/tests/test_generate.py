@@ -310,3 +310,23 @@ def test_a_pooled_pair_is_drawn_at_most_reuse_times_and_stays_proven(monkeypatch
                for i in range(len(ids) - mine.POOL_SIZE))
     mined = next(made)
     assert abs(mined - (mine.POOL_SIZE + 3000 / 3)) < 60, mined
+
+
+def test_a_degenerate_operand_is_one_edit_and_keeps_the_destination():
+    """Each edit changes one operand to a degenerate value, never writes x0,
+    and keeps the opcode; immediates land on 0 and ±1, shift amounts on 0, 1
+    and 31."""
+    from datagen.generate import _SHIFT_I_OPS, degenerate_operands, random_instruction
+    from emulator import I_TYPE
+    rng = np.random.default_rng(3)
+    table = build_opcode_table({'R_ALU': 0.55, 'I_ALU': 0.45})
+    imms, shamts = set(), set()
+    for _ in range(5000):
+        i = random_instruction(rng, opcode_table=table, dest_regs=list(range(1, 32)))
+        j = degenerate_operands(i, rng)
+        assert j.opcode == i.opcode and j.args[0] != 0
+        changed = [k for k in range(3) if i.args[k] != j.args[k]]
+        assert len(changed) <= 1
+        if j.opcode in I_TYPE and changed == [2]:
+            (shamts if j.opcode in _SHIFT_I_OPS else imms).add(j.args[2])
+    assert imms == {0, 1, -1} and shamts == {0, 1, 31}

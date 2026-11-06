@@ -162,14 +162,17 @@ dataflow graph unchanged does, exactly and by construction: a register rename,
 reordered independent instructions, an inserted dead instruction. Everything
 that needs the op-cell to compute does not emerge by itself — a commutative
 swap among them — since value prediction alone is satisfied by any essence it
-can read. The pressure is a pairwise behavioral distance:
-every two chunks' essences are held as far apart as their register files
-differ after them at shared inputs, so equivalent spellings meet and
-near-misses stay near. At one instruction it collapses every spelling group
-tried — copies, zero, doubling, the sign test, constants — to within 0.11 of a
-point while unrelated instructions keep their spread, and with its training
-input states aimed where each instruction's output changes, it still evaluates
-every held-out value exactly. At two instructions the best T2 is trained on
+can read. Two pressures supply it. A pairwise behavioral distance holds every
+two chunks' essences as far apart as their register files differ after them
+at shared inputs, so near-misses stay near and unrelated chunks apart; it can
+pull together only equivalent pairs a batch happens to hold. A behaviour
+anchor pulls each essence to a learned function of its register file at
+those inputs, the same point for every spelling of one function, with no
+pairing. At one instruction, trained with no equivalent pairs at all, they
+collapse every spelling group tried — copies, zero, doubling, the sign test,
+constants — to within 0.006 of a point while unrelated instructions keep
+their spread, and the encoder still evaluates every held-out value exactly.
+At two instructions the best T2 so far predates the anchor and is trained on
 two kinds of equivalent pair: named rewrites (commutative swaps,
 respellings, folds, cancellations, reassociations, identity writes), and pairs
 found by searching every single ALU instruction for one that computes what a

@@ -8,10 +8,10 @@ hparams.json + losses.json into a run directory.
 
 Usage (the frozen T1's command):
     python -m datagen --rule single --batch-size 384 --n-states 8 \\
-        --config configs/instr_alu_writers_partners025_aim050.json \\
+        --config configs/instr_alu_writers_degen025_aim050.json \\
         --count 500000 \\
       | train_encoder.py --d-model 128 --n-heads 4 --n-layers 2 \\
-        --d-out 64 --max-window 32 --vp-head-depth 3 --distance-weight 1.0 \\
+        --d-out 64 --max-window 32 --vp-head-depth 3 --distance-weight 1.0 --anchor-weight 1.0 \\
         --n-steps 500000 --out-dir "$OUT"
 """
 
@@ -73,6 +73,10 @@ def main():
                         "output's value from the essence, the output's "
                         "pointer and its inputs' values. The anchor states "
                         'ride in each batch.')
+    p.add_argument('--anchor-weight', type=float, default=0.0,
+                   help='squared chord between each row\'s essence and the '
+                        'behaviour anchor: a learned function of its register '
+                        'file at the witness states, pooled over placements.')
     p.add_argument('--distance-weight', type=float, default=0.0,
                    help='MSE between every two rows\' essence distance and '
                         'their behavioral distance at shared witness states '
@@ -110,6 +114,7 @@ def main():
         out_slot_weight=args.out_slot_weight,
         value_predict_weight=args.value_predict_weight,
         distance_weight=args.distance_weight,
+        anchor_weight=args.anchor_weight,
         vp_smooth_weight=args.vp_smooth_weight,
         device=device,
         on_log=save, save_every=args.save_every,

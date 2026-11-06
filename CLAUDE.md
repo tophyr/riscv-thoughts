@@ -151,7 +151,10 @@ not know you need.
    register number, or comparing outputs without the register's own old value
    gives a target that is nonzero for a rename, or zero between a copy and an
    identity write — no error, only a collapse objective pulling the wrong
-   pairs. `max_dist` comes from the bits a column never changes across the
+   pairs. The behaviour anchor (`BehaviourAnchor`) reads the same fields
+   and must pool over EVERY placement as a set: fed the canonical placement
+   alone, two equivalent chunks whose canonical orders differ get different
+   anchors, with no error. `max_dist` comes from the bits a column never changes across the
    fixed bound family (`bound_states`, `datagen.knownbits.observed_bits`), never from a static
    analysis of the spelling, which bounds equivalent spellings differently.
    (`datagen/tests/test_compare.py::test_register_file_fields_match_the_cpu_emulator`,

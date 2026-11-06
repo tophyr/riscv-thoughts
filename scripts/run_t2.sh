@@ -32,6 +32,9 @@ NPOOL=${NPOOL:-16}
 # Weight of the behavioral distance term on the essence (0 = off); its
 # equivalent pairs come from the corpus's partner chunk pairs.
 DIST=${DIST:-1.0}
+# Weight of the behaviour anchor on the essence (0 = off): an absolute target
+# computed from the chunk's register file at the witness states.
+ANCHOR=${ANCHOR:-0}
 # Local generator workers; with REMOTE_GEN set, generation runs on odin's pool
 # instead (LOCAL_GEN local workers beside it, PORT its link).
 GEN=${GEN:-26}
@@ -66,7 +69,8 @@ generate() {
 
 cell() {
   local DIST_SLUG=; [ "$DIST" != 0 ] && DIST_SLUG=_dist${DIST}
-  local OUT=t2_len${LEN}_d${DOUT}_s${STEPS}_dep${OC}_vp${VP}_pool${NPOOL}${DIST_SLUG}${TAG:+_$TAG}_${CORPUS_SLUG}
+  local ANCHOR_SLUG=; [ "$ANCHOR" != 0 ] && ANCHOR_SLUG=_anchor${ANCHOR}
+  local OUT=t2_len${LEN}_d${DOUT}_s${STEPS}_dep${OC}_vp${VP}_pool${NPOOL}${DIST_SLUG}${ANCHOR_SLUG}${TAG:+_$TAG}_${CORPUS_SLUG}
   # A re-run with the same knobs after a code change would overwrite the
   # recorded cell; name it with TAG instead.
   [ -f "runs/$OUT/t2.pt" ] && { echo "runs/$OUT already holds a t2.pt; pass TAG=<name>"; return 1; }
@@ -87,7 +91,7 @@ cell() {
   generate | python scripts/train_t2_encoder.py --t1-model "$T1" \
       --d-out "$DOUT" --d-event 16 --op-cell-depth "$OC" --vp-head-depth "$VP" \
       --n-pool-heads "$NPOOL" --route binding --distance-weight "$DIST" \
-      --n-steps "$STEPS" --out-dir "$OUT" \
+      --anchor-weight "$ANCHOR" --n-steps "$STEPS" --out-dir "$OUT" \
       > "$D/t2_${OUT}.log" 2>&1
   local RC=$?
   if [ ! -f "runs/$OUT/t2.pt" ]; then

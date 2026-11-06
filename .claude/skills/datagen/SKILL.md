@@ -80,7 +80,7 @@ reads the essence").
 ```bash
 RULE="cap=$LEN" CONFIG=configs/instr_alu_writers_chain010_rewrites025_minedlive025_aim050.json \
     REMOTE_GEN=56 LOCAL_GEN=5 ./multinode_gen.sh "$STEPS" \
-  | python scripts/train_t2_encoder.py --t1-model runs/t1_setvp_500k/encoder.pt \
+  | python scripts/train_t2_encoder.py --t1-model runs/t1_anchor_degen_500k/encoder.pt \
     --d-out 512 --d-event 16 --op-cell-depth 4 --vp-head-depth 12 \
     --n-pool-heads 16 --route binding --distance-weight 1.0 \
     --n-steps "$STEPS" --out-dir "$OUT"
@@ -148,21 +148,22 @@ exists reads a partial model.
 
 **T1 config.** T1 and T2 run the same core at the same settings, so the
 command below differs from the T2 cell only in its ingestion front-end and its
-hparams. Its corpus is the writers corpus with partner pairs and half of every
-row's anchor states aimed where its output changes (EXPERIMENT_LOG, "The
-register frame", findings 41–43, 50, 54 and 59). The frozen T1 is
-`runs/t1_setvp_500k`; the T1s of findings 50 and 54 do not load into the
-current core, whose pool and evaluator differ from theirs. Its vp head has three hidden layers (the
+hparams. Its corpus is the writers corpus with a quarter of instructions
+given a degenerate operand and half of every row's anchor states aimed where
+its output changes, with no partner pairs; collapse comes from the behaviour
+anchor (`--anchor-weight`; EXPERIMENT_LOG, "The behaviour anchor", findings 64
+and 65). The frozen T1 is `runs/t1_anchor_degen_500k`; earlier T1s do not
+load into the current core, which carries the anchor. Its vp head has three hidden layers (the
 trainer's default) of the residual-with-LayerNorm form every vp head takes, the
 smallest depth with which T1 reaches exact vp at held-out anchors, and that
 takes the 500k-step schedule (EXPERIMENT_LOG, "T2 faithfulness", finding 33).
 
 ```bash
 python -m datagen --rule single --batch-size 384 --n-states 8 \
-    --config configs/instr_alu_writers_partners025_aim050.json --count 500000 \
+    --config configs/instr_alu_writers_degen025_aim050.json --count 500000 \
   | python scripts/train_encoder.py --d-model 128 --n-heads 4 --n-layers 2 \
     --d-out 64 --max-window 32 --vp-head-depth 3 --distance-weight 1.0 \
-    --n-steps 500000 --out-dir "$OUT"
+    --anchor-weight 1.0 --n-steps 500000 --out-dir "$OUT"
 ```
 
 datagen ships each row's register file after the chunk at 64 shared witness
@@ -185,7 +186,7 @@ there is no way to run the two tiers on different versions of it.
 `load_frozen_encoder` and `load_t2` (`scripts/_common.py`) call a strict
 `load_state_dict` with no remapping, and the core has no branch for an
 alternative slot seeding, pool channel, read pulse or vp-head form. A
-checkpoint carrying a pointer projection (`pool_ptr`), lacking the pool's
+checkpoint lacking the behaviour anchor (`anchor.*`), carrying a pointer projection (`pool_ptr`), lacking the pool's
 self-colour projection (`pool_self`), whose vp head emits one prediction
 rather than a set, or whose vp head is a plain ReLU stack rather than
 `VPHead` fails at load. A change to the core's
@@ -324,7 +325,7 @@ corpus"). Validation: `validate_distribution` (`datagen/generate.py`); the
 accepted non-opcode keys are `_CONFIG_EXTRA_KEYS` and an unknown key is a hard
 error.
 
-Five configs exist. Add one when a run needs a corpus none of them describes,
+Six configs exist. Add one when a run needs a corpus none of them describes,
 and delete it once nothing runs it — an unused config is a corpus nobody can
 attribute a result to.
 
@@ -334,17 +335,21 @@ attribute a result to.
   chain or aim → a clean, all-valid, always-register-writing corpus. Every
   chunk is pure ALU, so `cap=N` and `branch+cap=N` behave identically here and
   the scripts use plain `cap=N`.
-- `instr_alu_writers_partners025_aim050.json` — **T1's training corpus.** The
-  writers corpus plus two blocks. `partners: {rate: 0.25}`: a quarter of each
-  batch is pairs of rows, two different spellings of one function on the same
-  registers, the equivalent pairs the behavioral distance term needs and a
-  naturally drawn batch almost never holds — single instructions from
-  `datagen.generate.PARTNER_GROUPS` under `--rule single`, rewrite pairs from
-  `sample_chunk_partner_pair` under a longer rule. `aim: {fraction: 0.5}`: half
-  of every row's anchor states are rewritten in pairs to straddle the inputs
-  where the row's output changes (`datagen/aim.py`); without it the distance
-  term's T1 fails comparisons near their immediate (finding 42). A scoring
-  corpus (`--heldout-anchors`) is never aimed.
+- `instr_alu_writers_degen025_aim050.json` — **T1's training corpus.** The
+  writers corpus plus two blocks. `degenerate: {rate: 0.25}`: a quarter of
+  instructions get one degenerate operand — an immediate of 0 or ±1, a shift
+  of 0, 1 or 31, an x0 source, an operand read twice, or the destination made
+  a source (`datagen.generate.degenerate_operands`) — as unpaired rows: the
+  spellings where equivalences live, which a uniform draw rarely makes and
+  the behaviour anchor can only place once training shows them (finding 64).
+  `aim: {fraction: 0.5}`: half of every row's anchor states are rewritten in
+  pairs to straddle the inputs where the row's output changes
+  (`datagen/aim.py`); without it the distance term's T1 fails comparisons
+  near their immediate (finding 42). A scoring corpus (`--heldout-anchors`)
+  is never aimed.
+- `instr_alu_writers_chain010_degen025_aim050.json` — **the pair-free T2
+  corpus** (phase 17): chain rate 0.10 and the T1 corpus's two blocks, no
+  partner pairs.
 - `instr_alu_writers_chain010_rewrites050_aim050.json` — **T2's rewrite-only
   corpus**, finding 50's. The writers corpus plus three blocks. `chain: {rate: 0.10}`: a
   uniform register draw leaves only ~4.7% of two-instruction chunks with the
@@ -484,7 +489,7 @@ by its directory name.
   ```bash
   RULE="cap=2" CONFIG=configs/instr_alu_writers_chain010_rewrites050_aim050.json \
     ./multinode_gen.sh 1000000 \
-    | python scripts/train_t2_encoder.py --t1-model runs/t1_setvp_500k/encoder.pt \
+    | python scripts/train_t2_encoder.py --t1-model runs/t1_anchor_degen_500k/encoder.pt \
       --d-out 512 --d-event 16 --op-cell-depth 4 --vp-head-depth 12 \
       --n-pool-heads 16 --route binding --distance-weight 1.0 \
       --n-steps 1000000 --out-dir "$OUT"
@@ -571,7 +576,7 @@ Remote operational facts:
 ## Where things live / what's tracked
 
 - `runs/<name>/` — checkpoints + hparams.json + losses.json + corpus.json
-  (gitignored). `runs/t1_setvp_500k` is the frozen T1;
+  (gitignored). `runs/t1_anchor_degen_500k` is the frozen T1;
   `runs/eval/` holds the shared held-out scoring corpora `run_t2.sh` writes.
   `.rvt` files are large binary; keep them out of commits.
 - Pipeline regression tests: `scripts/tests/test_pipeline.py` (covers rule

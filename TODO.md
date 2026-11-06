@@ -69,16 +69,17 @@ longer equivalent, which must stay far:
 The guard on all of this is that inequivalent pairs stay apart. The aliasing
 control, `x+x` against `x+y` — one spelling with an operand repeated, which a
 rename cannot reach — reads 0.825 against 1.255 for unrelated chunks at T2
-(finding 61) and 1.086 against 1.120 at T1 (finding 59). A collapse objective
+(finding 61) and 1.088 against 1.122 at T1 (phase 17, finding 65). A collapse objective
 that pulls those together is a worse failure than loose collapse (METRICS.md).
 
 ## Milestones
 
 1. **[COMPLETE] Faithful at len=2, at held-out anchors, from the essence.** The
-   frozen T1 (`runs/t1_setvp_500k`, finding 59) evaluates 2,457,595 of
-   2,457,600 held-out (chunk, state, output) triples exactly with a
-   three-layer residual vp head, its emitted wiring exact on every
-   instruction. The best T2 over it is at **99.8965%**, 5,006 failing triples
+   frozen T1 (`runs/t1_anchor_degen_500k`, EXPERIMENT_LOG, "The behaviour
+   anchor", finding 65) evaluates all 2,457,600 held-out (chunk, state,
+   output) triples exactly with a three-layer residual vp head, its emitted
+   wiring exact on every instruction. The best T2, over phase 16's T1, is at
+   **99.8965%**, 5,006 failing triples
    of 4,835,008, after 3M steps, one seed, binding exact on every chunk;
    outputs that depend on three inputs (one instruction's result fed to
    another with a third input) are at 96.1% and everything else above 99.9%
@@ -112,32 +113,27 @@ that pulls those together is a worse failure than loose collapse (METRICS.md).
 
 In order. Tasks 1 and 2 are required for the MVP.
 
-### 1. Composition built into the map: operators, not vectors
+### 1. Collapse from the function at T2, with no pairs
 
-Collapse reaches an operation family only when its pairs are
-in training: with shift folds held out of the search, `ADD t,a,a ; ADD t,t,t`
-and `SLLI t,a,2` stay 1.10 apart although `SLLI x,1` ≡ `ADD x,x` is trained
-(finding 56). They would meet unpaired only if the op-cell combines
-descriptions the way functions compose, and nothing asks it to. The candidate
-prior is on how descriptions combine, not where they land — the same move as
-the rename symmetry, built in because no flat vector can learn it.
+A pairwise term collapses only the families its partner pairs draw (finding
+56). Describing instructions as linear operators would carry folds to pairs
+never shown, but no compact value embedding makes the ALU linear, and a
+learned approximate one is not exact (EXPERIMENT_LOG, "The behaviour
+anchor", findings 62 and 63). The behaviour anchor gives each function one
+target with no pairing (RISCV_DESIGN.md, "Collapse"), and a T1 trained with
+it and no partner pairs is exact and collapses as tightly as the paired T1
+(findings 64 and 65).
 
-- **The idea.** Each instruction is an operator K_f on a learned embedding of
-  register values, fitted so K_f ψ(x) ≈ ψ(f(x)) (a Koopman representation);
-  a chunk's description is the product of its instructions' operators along
-  the dataflow. If K for `ADD x,x` equals K for `SLLI 1`, then K² equals K
-  for `SLLI 2` with no pair shown.
-- **What is hard.** Two-input operations are not maps of one value, so a
-  chunk is a tensor contraction over its dataflow graph, not a product.
-  Bitwise operations and comparisons are not linear on integers, so a finite
-  lift is approximate and its error compounds with depth. T1 would emit an
-  operator and a binding, and the evaluator would apply the operator: a
-  change to the tier contract.
-- **The first test.** Unary functions of one register (`ADDI`, `XORI`,
-  `SLLI`, `SRLI`, `ANDI`, `ORI`) at len 2: learn ψ and the operators from
-  single instructions alone, and score finding 56's held-out classes with no
-  fold pair in training. It says whether the prior buys transfer before any
-  redesign.
+In training: T2 over `runs/t1_anchor_degen_500k` on
+`configs/instr_alu_writers_chain010_degen025_aim050.json` (no partner pairs),
+`ANCHOR=1.0`, 1M steps, and the same cell without the anchor at 150k steps as
+the control. It succeeds if, with no pair in training, every class in the
+Mission's table collapses — the folds and finding 56's shift folds included
+(`probes/novel_equivalences.py`, `probes/partner_chunks.py`) — with the
+aliasing control and near-misses as far apart, and vp at least finding 60's
+99.56% at the same 1M steps. If it does, the partner-pair machinery (the
+named rewrites, the mined pairs and their solver) is a superseded path to
+delete once the comparison is recorded.
 
 ### 2. Carry len=2's collapse to len=4 (milestone 3)
 
@@ -278,12 +274,6 @@ The chain rate and the architecture settings argued from vp (findings 21, 26,
 when a decision turns on it.
 
 ## Long horizon
-
-**Equivalence that composes.** For the essence to represent the function
-rather than the pairs it was shown, the op-cell has to describe operations so
-that descriptions compose. The test is finding 56's held-out family: a change
-succeeds when the shift folds collapse without a shift fold in training. The
-candidate is task 1.
 
 Loosened boundary supervision; eventually natural language
 (WHAT_IS_A_THOUGHT.md, "Method vs. Cognition").

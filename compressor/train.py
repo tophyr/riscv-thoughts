@@ -469,6 +469,17 @@ def distance_loss(essence, target, row_mask):
     return ((dist - chord) ** 2 * w).sum() / w.sum().clamp(min=1e-12)
 
 
+def anchor_loss(essence, anchor, row_mask):
+    """Mean squared chord between each valid row's unit essence and its unit
+    behaviour anchor Φ (`BehaviourAnchor`): an absolute target that is a
+    function of the behaviour alone, so equivalent rows are pulled to one
+    point without being paired in a batch."""
+    e, a = F.normalize(essence, dim=-1), F.normalize(anchor, dim=-1)
+    sq = ((e - a) ** 2).sum(-1)
+    m = row_mask.float()
+    return (sq * m).sum() / m.sum().clamp(min=1.0)
+
+
 class _LRClock:
     """The float LR schedule driving an optimizer whose lr is a device tensor.
     A tensor lr is what lets clip + Adam compile into one graph without a
@@ -823,7 +834,7 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
                      pc_writes_weight=0.1, in_slot_weight=0.1,
                      out_slot_weight=0.1, value_predict_weight=1.0,
                      vp_smooth_weight=0.2,
-                     distance_weight=0.0,
+                     distance_weight=0.0, anchor_weight=0.0,
                      resume=None, device='auto', on_log=None, save_every=10000,
                      compile_step=True):
     """The ONE trainer for the equivariant Compressor — T1 and T2 run the SAME
@@ -891,7 +902,7 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
             f'(val {r["valid"]:.4f} li {r["live_in"]:.3f} lo {r["live_out"]:.3f} '
             f'pc {r["pc_writes"]:.3f} is {r["in_slot"]:.3f} os {r["out_slot"]:.3f} '
             f'vp {r["value_pred"]:.4f} '
-            f'ds {r["distance"]:.4f}) '
+            f'ds {r["distance"]:.4f} an {r["anchor"]:.4f}) '
             f'B={r["n_chunks"]} I={r["n_instrs"]}  '
             f'lr {lr_now:.1e}  {ms:.0f}ms/step  '
             f'eta {timedelta(seconds=int(eta))}')
@@ -907,12 +918,14 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
     vp_active = value_predict_weight > 0
     valid_active = valid_weight > 0
     distance_active = distance_weight > 0
-    if distance_active and not vp_active:
-        raise ValueError('distance_weight > 0 needs value prediction on')
+    anchor_active = anchor_weight > 0
+    rf_active = distance_active or anchor_active
+    if rf_active and not vp_active:
+        raise ValueError('the distance and anchor terms need value prediction on')
     # Prefetcher overlaps CPU-side prep with GPU work — shared by both tiers.
     batch_source = TrainBatchPrefetcher(
         batch_iter, pack=dict(vp=vp_active, valid=valid_active,
-                              distance=distance_active))
+                              distance=rf_active))
     first, batch_source = _peek(batch_source)
     if first is None:
         return model, log.losses
@@ -953,7 +966,7 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
     def _fwd_loss(tok, pad, w0, w1, wo, active,
                   li, lo, pc, in_slot, out_slot, out_values, vp_mask, in_values,
                   in_roles, valid_f,
-                  ike, oke, distance_target):
+                  ike, oke, distance_target, rf_pos, rf_wo, n_wo):
         content_seq, c0, c1, co = _content(tok, pad, w0, w1, wo, active)
         T, essence = comp.encode_state(content_seq, c0, c1, co, active)
         valid_loss = (((essence.norm(dim=-1) - valid_f) ** 2).mean()
@@ -967,6 +980,8 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
               if vp_active else essence.new_zeros(()))
         ds = (distance_loss(essence, distance_target, vp_mask)
               if distance_active else essence.new_zeros(()))
+        an = (anchor_loss(essence, comp.anchor(rf_pos, rf_wo, n_wo), vp_mask)
+              if anchor_active else essence.new_zeros(()))
         total = (valid_weight * valid_loss
                  + live_in_weight * bl['live_in']
                  + live_out_weight * bl['live_out']
@@ -975,12 +990,13 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
                  + out_slot_weight * bl['out_slot']
                  + value_predict_weight * vp
                  + distance_weight * ds
+                 + anchor_weight * an
                  )
         metrics = {'total': total, 'valid': valid_loss,
                    'live_in': bl['live_in'], 'live_out': bl['live_out'],
                    'pc_writes': bl['pc_writes'], 'in_slot': bl['in_slot'],
                    'out_slot': bl['out_slot'], 'value_pred': vp,
-                   'distance': ds}
+                   'distance': ds, 'anchor': an}
         return total, metrics, None
 
     stage = _H2DStager(device)
@@ -996,8 +1012,8 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
             (next(staged), next(staged), next(staged), next(staged)) if vp_active
             else (_dummy, _dummy, _dummy, _dummy))
         valid_f = next(staged) if valid_active else _dummy
+        rf_t = [next(staged) for _ in range(8)] if rf_active else [_dummy] * 8
         if distance_active:
-            rf_t = [next(staged) for _ in range(8)]
             # Outside the compiled step (the targets are data), into one
             # persistent buffer, since the step's graph replay reads its
             # inputs at the addresses it was captured with.
@@ -1006,7 +1022,7 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
         else:
             distance_t = _dummy
         return (*fixed, out_values_t, vp_mask_t, in_values_t, in_roles_t, valid_f,
-                IN_K, OUT_K, distance_t)
+                IN_K, OUT_K, distance_t, rf_t[0], rf_t[3], rf_t[7])
 
     def _extra(item, aux):
         return {'n_chunks': N_CHUNKS, 'n_instrs': item[2]}
@@ -1030,7 +1046,7 @@ def train_encoder(batch_iter, *,
                   in_slot_weight=0.1, out_slot_weight=0.1,
                   value_predict_weight=1.0,
                   vp_smooth_weight=0.2,
-                  distance_weight=0.0,
+                  distance_weight=0.0, anchor_weight=0.0,
                   device='auto', on_log=None, save_every=10000,
                   compile_step=True):
     """Train a T1 encoder on RVT batches.
@@ -1079,7 +1095,7 @@ def train_encoder(batch_iter, *,
         in_slot_weight=in_slot_weight, out_slot_weight=out_slot_weight,
         value_predict_weight=value_predict_weight,
         vp_smooth_weight=vp_smooth_weight,
-        distance_weight=distance_weight,
+        distance_weight=distance_weight, anchor_weight=anchor_weight,
         device=device, on_log=on_log, save_every=save_every,
         compile_step=compile_step)
 
@@ -1621,7 +1637,7 @@ def train_t2_encoder(batch_iter, t1_encoder, *,
                      pc_writes_weight=0.1,
                      in_slot_weight=0.1, out_slot_weight=0.1,
                      value_predict_weight=0.0, vp_smooth_weight=0.2,
-                     distance_weight=0.0,
+                     distance_weight=0.0, anchor_weight=0.0,
                      t2_checkpoint=None, t2_route='binding',
                      device='auto',
                      on_log=None, save_every=10000, compile_step=True):
@@ -1640,6 +1656,6 @@ def train_t2_encoder(batch_iter, t1_encoder, *,
         in_slot_weight=in_slot_weight, out_slot_weight=out_slot_weight,
         value_predict_weight=value_predict_weight,
         vp_smooth_weight=vp_smooth_weight, distance_weight=distance_weight,
-        resume=t2_checkpoint, device=device, on_log=on_log,
+        anchor_weight=anchor_weight, resume=t2_checkpoint, device=device, on_log=on_log,
         save_every=save_every, compile_step=compile_step)
 
