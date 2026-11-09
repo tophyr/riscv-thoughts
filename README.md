@@ -172,17 +172,15 @@ pairing. At one instruction, trained with no equivalent pairs at all, they
 collapse every spelling group tried — copies, zero, doubling, the sign test,
 constants — to within 0.006 of a point while unrelated instructions keep
 their spread, and the encoder still evaluates every held-out value exactly.
-At two instructions the best T2 so far predates the anchor and is trained on
-two kinds of equivalent pair: named rewrites (commutative swaps,
-respellings, folds, cancellations, reassociations, identity writes), and pairs
-found by searching every single ALU instruction for one that computes what a
-two-instruction chain computes, each proved equal on every input. It
-collapses every class tried, named or found — folds of `ANDI`, `ORI` and
-shift chains, a negation flip, doubling twice, cancellations — to within
-0.05, against 1.25 for unrelated chunks, while value prediction holds at
-99.90%. An operation family whose pairs are kept out of training does not
-collapse: collapse follows from the function within the families the pairs
-reach, and does not transfer to another.
+At two instructions, also with no equivalent pairs, the same two pressures
+collapse every class tried — folds of `ANDI`, `ORI` and shift chains, a
+negation flip, doubling twice, cancellations, reassociations — to within
+0.07, against 1.25 for unrelated chunks, with value prediction at 99.56%
+after 1M steps, equal to a T2 trained on equivalent pairs at that budget.
+The pairwise distance alone collapses only equivalences a batch pairs; the
+anchor reaches families no row pairs. Two chunks that are not
+equivalent are held apart less than their behaviour says: `x+x` against
+`x+y` sits at 0.73.
 
 Beyond both lies T3, the first tier that must *compose* bindings rather than
 merely emit them.
@@ -225,7 +223,7 @@ datagen/        RVT batch format + chunk analysis: SSA, anchor
                 execution, the structural signature (signature.py),
                 canonical input roles (roles.py), behavioral binding
                 and value targets, curated equivalence classes and the
-                partner pairs drawn from them (generate.py)
+                equivalent pairs the probes build from them (generate.py)
 compressor/     Equivariant Compressor (T1/T2), shared training loop
                 (train.py), binding and collapse scoring (eval.py)
 scripts/        Training and evaluation entry points

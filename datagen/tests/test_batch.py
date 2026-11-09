@@ -478,30 +478,6 @@ def test_fixed_shape_single_rule_out_regs():
     assert any(b.out_regs_valid.any() for b in batches)
 
 
-def test_partner_rate_places_pairs_of_equivalent_chunks():
-    """The last rows of a batch at partner_rate 0.5 are pairs, each two
-    spellings of one function, as single instructions and as chunks."""
-    from datagen.generate import sample_chunk_partner_pair
-    from emulator import run as emu_run
-    rng = np.random.default_rng(5)
-    states = draw_anchor_states(np.random.default_rng(1), 16)
-    for rule, L in ((single(), 1), (length_cap(3), 3)):
-        gen = collect_into_batches(
-            generate_chunks(rule, rng), batch_size=16,
-            draw_anchors=lambda k: draw_anchor_states(rng, k * 4).reshape(k, 4, -1),
-            partner_rate=0.5, partner_sampler=lambda: sample_chunk_partner_pair(rng, L),
-            max_chunk_len=L)
-        b = next(gen)
-        decode = lambda i: _decode_all(b.tokens[i, :b.token_lens[i]].tolist())
-        for i in range(8, 16, 2):
-            x, y = decode(i), decode(i + 1)
-            assert len(x) <= L and len(y) <= L
-            for s in states:
-                s = s.copy(); s[0] = 0
-                assert np.array_equal(emu_run(x, s.copy())[0].regs,
-                                      emu_run(y, s.copy())[0].regs), (x, y)
-
-
 def _decode_all(toks):
     pos, out = 0, []
     while pos < len(toks):

@@ -6,15 +6,16 @@ For each chunk, the frozen T1 encodes each instruction and (under
 --route binding) emits its wiring; T2 runs the register-state core over the
 chunk with that wiring and pools the written slots into an essence.
 Supervision is value prediction, the binding heads, and (with
---distance-weight) the behavioral distance term.
+--distance-weight) the behavioral distance term, and (with --anchor-weight)
+the behaviour anchor.
 
 Usage (scripts/run_t2.sh is the canonical launcher):
     python -m datagen --rule cap=2 --batch-size 384 --n-states 8 \\
-        --config configs/instr_alu_writers_chain010_rewrites050_aim050.json \\
+        --config configs/instr_alu_writers_chain010_degen025_aim050.json \\
         --count 1000000 \\
       | train_t2_encoder.py --t1-model runs/t1_anchor_degen_500k/encoder.pt \\
         --d-out 512 --op-cell-depth 4 --vp-head-depth 12 --n-pool-heads 16 \\
-        --distance-weight 1.0 --n-steps 1000000 --out-dir "$OUT"
+        --distance-weight 1.0 --anchor-weight 1.0 --n-steps 1000000 --out-dir "$OUT"
 """
 
 import argparse

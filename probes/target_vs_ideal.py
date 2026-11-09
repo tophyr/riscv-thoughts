@@ -29,7 +29,7 @@ from datagen.ideal import Behaviour, ideal_distance
 from emulator import Instruction
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 1000
-CONFIG = 'configs/instr_alu_writers_chain010_rewrites050_aim050.json'
+CONFIG = 'configs/instr_alu_writers_chain010_degen025_aim050.json'
 _I_IMM = {'ADDI', 'SLTI', 'SLTIU', 'XORI', 'ORI', 'ANDI'}
 _R = ['ADD', 'SUB', 'SLL', 'SLT', 'SLTU', 'XOR', 'SRL', 'SRA', 'OR', 'AND']
 

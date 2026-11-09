@@ -42,34 +42,33 @@ that leave the chunk's live dataflow graph unchanged — a rename, a reordering,
 dead code — give the encoder identical input, so they collapse **by
 construction** (RISCV_DESIGN.md, "GVN"). Those where two different graphs
 compute one function — `ADDI x,x,1; ADDI x,x,1` against `ADDI x,x,2` — collapse
-only if training pulls them together: the behavioral distance term (RISCV_DESIGN.md,
-"Collapse") trains on *partner pairs*, two spellings of one function placed in
-the same batch, and a family of equivalences collapses only when its pairs are
-among them (findings 56 and 57). Partner pairs come from a hand-written list
-of rewrites and from a search that finds, for a random two-instruction chain, a
-single instruction computing the same thing, proved equal by a solver.
+only if training pulls them together. The behaviour anchor (RISCV_DESIGN.md,
+"Collapse") does that with no pairing: each essence is pulled to a learned
+function of its behaviour, so every spelling of one function has one target.
 
-The table gives essence distances on the best T2 so far (EXPERIMENT_LOG, "The
-register frame", finding 61), 2,000 pairs per class (`probes/frame_scorecard.py`,
-`probes/novel_equivalences.py`). A distance is the chord between unit essences:
-0 is the same point, and two unrelated chunks sit at about 1.25. Each class is
-read beside a *near-miss*, the same pair with one detail changed so they are no
-longer equivalent, which must stay far:
+The table gives essence distances on the T2 of EXPERIMENT_LOG, "The behaviour
+anchor", finding 67 — trained with no equivalent pairs, 1M steps — 2,000
+pairs per class (`probes/frame_scorecard.py`, 1,000 for
+`probes/novel_equivalences.py` and `probes/partner_chunks.py`). A distance is
+the chord between unit essences: 0 is the same point, and two unrelated
+chunks sit at about 1.25. Each class is read beside a *near-miss*, the same
+pair with one detail changed so they are no longer equivalent, which must
+stay far:
 
 | equivalence class | equivalent pair, against its near-miss |
 |---|---|
 | register rename, reordering of independent instructions, dead code, an x0-write beside live instructions, a commutative swap of two fresh operands into a third register | 0 by construction |
-| a respelling, a cancelling pair, a reassociation | 0.0002–0.002 against 0.58–1.10 |
-| a fold of two literals (`ADDI`, `XORI`, `ANDI`, `ORI`, shifts) | 0.022–0.035 against 0.42–1.17 |
-| a negation flip through `SUB` from x0; doubling twice against `SLLI 2` | 0.029; 0.026, against 1.13; 1.14 |
-| a same-value write against its absence | 0.046 against 0.91 |
-| a commutative swap whose destination or operand is a swapped register, shared, read again or another instruction's result | 0.007–0.048; 0.187 for a composed operand in a one-output chunk |
-| an operation family no training pair draws | not collapsed: shift folds at 1.10–1.17 with shifts held out of the search (finding 56) |
+| a respelling, a reassociation, a cancelling pair | 0.0008–0.042 against 0.75–0.88 |
+| a fold of two literals (`ADDI`, `XORI`, `ANDI`, `ORI`, shifts) | 0.040–0.071 against 0.41–0.85 |
+| a negation flip through `SUB` from x0; doubling twice against `SLLI 2`; an add then a subtract of one register | 0.065; 0.030; 0.061, against 0.91; 1.12; 0.89 |
+| a same-value write against its absence | 0.022 against 0.85 |
+| a commutative swap whose destination or operand is a swapped register, shared, read again or another instruction's result | 0.0009–0.020 |
 
 The guard on all of this is that inequivalent pairs stay apart. The aliasing
 control, `x+x` against `x+y` — one spelling with an operand repeated, which a
-rename cannot reach — reads 0.825 against 1.255 for unrelated chunks at T2
-(finding 61) and 1.088 against 1.122 at T1 (phase 17, finding 65). A collapse objective
+rename cannot reach — reads 0.727 against 1.249 for unrelated chunks at T2,
+where its behaviour puts it at 1.02 (finding 67), and 1.088 against 1.122 at
+T1 (finding 65). A collapse objective
 that pulls those together is a worse failure than loose collapse (METRICS.md).
 
 ## Milestones
@@ -78,20 +77,19 @@ that pulls those together is a worse failure than loose collapse (METRICS.md).
    frozen T1 (`runs/t1_anchor_degen_500k`, EXPERIMENT_LOG, "The behaviour
    anchor", finding 65) evaluates all 2,457,600 held-out (chunk, state,
    output) triples exactly with a three-layer residual vp head, its emitted
-   wiring exact on every instruction. The best T2, over phase 16's T1, is at
-   **99.8965%**, 5,006 failing triples
-   of 4,835,008, after 3M steps, one seed, binding exact on every chunk;
-   outputs that depend on three inputs (one instruction's result fed to
-   another with a third input) are at 96.1% and everything else above 99.9%
-   (EXPERIMENT_LOG, "The register frame", finding 61). The same configuration
-   fails 21,248 at 1M steps (finding 60), so configurations are compared at a
-   stated step budget.
+   wiring exact on every instruction. The T2 over it, trained with no
+   equivalent pairs, is at **99.5638%** after 1M steps, 21,089 failing
+   triples of 4,835,008, one seed, binding exact on every chunk; outputs that
+   depend on three inputs (one instruction's result fed to another with a
+   third input) are at 88.0% and everything else above 99.5% (finding 67).
+   Phase 16's paired T2 failed 21,248 at 1M and 5,006 at 3M (EXPERIMENT_LOG,
+   "The register frame", findings 60 and 61), so configurations are compared
+   at a stated step budget.
 
-2. **[COMPLETE] Computed equivalents collapse at len=2, within the families
-   the training pairs reach.** Finding 61's T2 collapses every two-to-one
-   equivalence the probes build and every named rewrite, at vp 99.90%, one
-   seed (Mission's table). A family no pair draws does not collapse (finding
-   56); that is task 1.
+2. **[COMPLETE] Computed equivalents collapse at len=2, with no pairs.**
+   Finding 67's T2 collapses every two-to-one equivalence the probes build
+   and every named rewrite with no equivalent pair in training (Mission's
+   table). Its aliasing control and threshold resolution are task 1.
 
 3. **vp = 0 and collapse at len=4, then len=8** (task 2). A dead instruction
    is 15% of len=4 and 46% of len=8 chunks (finding 33); its reads are in the
@@ -124,21 +122,43 @@ target with no pairing (RISCV_DESIGN.md, "Collapse"), and a T1 trained with
 it and no partner pairs is exact and collapses as tightly as the paired T1
 (findings 64 and 65).
 
-In training: T2 over `runs/t1_anchor_degen_500k` on
-`configs/instr_alu_writers_chain010_degen025_aim050.json` (no partner pairs),
-`ANCHOR=1.0`, 1M steps, and the same cell without the anchor at 150k steps as
-the control. It succeeds if, with no pair in training, every class in the
-Mission's table collapses — the folds and finding 56's shift folds included
-(`probes/novel_equivalences.py`, `probes/partner_chunks.py`) — with the
-aliasing control and near-misses as far apart, and vp at least finding 60's
-99.56% at the same 1M steps. If it does, the partner-pair machinery (the
-named rewrites, the mined pairs and their solver) is a superseded path to
-delete once the comparison is recorded.
+A T2 over it, also with no partner pairs, with the chunk-level degenerate
+edits (`degenerate_chunk`), collapses every probed class at 1M steps —
+finding 53's classes 0.030–0.069, the shift folds among them — at vp
+99.5638%, equal to the paired T2 at the same budget (findings
+66 and 67). What is open:
+
+- **The aliasing control.** It holds `x+x` against `x+y` at 0.727 where the
+  behaviour target puts it at a chord of 1.02, and the paired T2 at 0.811
+  (finding 67). The essence follows Φ, and grading Φ with the distance term
+  does not move it (finding 68), nor does a third of the anchor's weight
+  (finding 69), nor Φ reading only each position's change (finding 71).
+- **Threshold resolution.** The distance target and the anchor see a
+  comparison's threshold only through the 64 witness states, about 52 of
+  whose values fall inside the 12-bit immediate range, so `SLTI k` against
+  `k+16` reads 0.003 or 0.12 depending on whether a witness value lies
+  between, and `k+16` can sit closer to `k` than `k+1` does (finding 70).
+  Value prediction separates functions inside such a cell but does not grade
+  them.
+- **The planned fix for both: Φ as an expectation over fresh states.** Φ
+  reads the 64 fixed witness states as one fingerprint, so those states set
+  both its identity cells and its distances. Instead, Φ averages a learned
+  per-state encoding of (inputs, outputs) over states drawn fresh and
+  unaimed for every row. Its expected value depends only on the function, so
+  equivalent chunks keep one target in expectation, and with a bounded
+  encoding two functions' targets differ by at most a multiple of the
+  probability they disagree, so every threshold is graded. The cost is noise:
+  each row's target is a 64-sample estimate. It needs a new batch field (each
+  row's register file at its own unaimed states under every placement), so
+  the RVT format changes and both tiers retrain.
+- **The step budget.** At 3M steps the paired T2 reached 99.8965%; the
+  pair-free cell has not been run past 1M. Held until the aliasing test
+  settles the cell's configuration.
 
 ### 2. Carry len=2's collapse to len=4 (milestone 3)
 
-Finding 61's cell at `LEN=4`, scored against the same guard: its aliasing
-control (0.825 against 1.255 unrelated) and near-miss distances must not fall
+Finding 67's cell at `LEN=4`, scored against the same guard: its aliasing
+control (0.727 against 1.249 unrelated) and near-miss distances must not fall
 with the rest. Before training:
 
 1. **The rename in the distance target.** The target minimises over every
@@ -156,7 +176,7 @@ with the rest. Before training:
    moves values between positions (finding 40). Embedding each (colour, value)
    pair with one shared layer and summing removes the order, and most of the
    input layer with it. Needs a remint of T1 and a comparison against
-   finding 61.
+   finding 67.
 3. **Anchor states.** On the chain-0.10 writers corpus with half the states
    aimed (`datagen/aim.py`), aiming straddles a comparison's threshold on
    nearly every row up to len=4 at 8 states, and an add's carry on 75% of
@@ -166,14 +186,11 @@ with the rest. Before training:
    puts such a result at the threshold. Measure at len=4; use 16 states if 8
    leave carries uncovered. The evaluator runs once per state, so this is the
    step-time cost.
-4. **Equivalents with no single-instruction form.** The search finds only
-   equivalences one instruction computes; one whose every spelling is two
-   instructions or longer — reassociations, commutative swaps in context —
-   comes only from the hand-written rewrites, whose operand contexts at len=4
-   are unmeasured. A search over two-instruction candidates, or pairing
-   generated chunks whose register-file fields agree (most such matches in
-   the natural stream are renames, already collapsed), would draw them from
-   the function.
+4. **The chunk shapes at length.** The anchor places only shapes training
+   shows (findings 64 and 66), and at len=4 a fold or cancellation can span
+   instructions with others between them. `degenerate_chunk` ties one later
+   instruction to one earlier one; measure how often the len-4 corpus makes
+   each shape the probes build before training on it.
 
 ### 3. No-write instructions are invisible to the essence
 
@@ -272,6 +289,21 @@ The chain rate and the architecture settings argued from vp (findings 21, 26,
 29, 30) were measured at 8 fixed anchor states, where the head stored answers
 (finding 32), and have not been re-derived at held-out anchors. Re-check one
 when a decision turns on it.
+
+### Instructions as small matrices along the bits
+
+No compact embedding of a whole value makes the ALU linear (finding 62),
+but every ALU operation is a small state machine run along the bit
+positions: addition is a product of 32 two-by-two matrices on the carry,
+chosen by each position's input bits; bitwise operations carry no state;
+shifts move positions; a comparison is answered at the last bit. Machines
+compose into a machine whose state is the pair of states, and a function's
+minimal machine is unique up to a change of basis, so `ADD;ADD` and
+`SLLI 2` would minimise to one machine with no pair shown. A learned version
+would make composition structural rather than learned. Open: an invariant
+to compare machines by, since raw entries depend on the basis; state growth
+under composition at length; and what T3 would consume. Worth building if
+the anchor's learned composition degrades at len=4.
 
 ## Long horizon
 

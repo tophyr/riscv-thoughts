@@ -50,7 +50,7 @@ from . import (
     RVT_FORMAT, generate_chunks, collect_into_batches,
     draw_anchor_states, heldout_anchor_states,
     DEFAULT_DISTRIBUTION, build_opcode_table, validate_distribution,
-    load_distribution, sample_chunk_partner_pair,
+    load_distribution,
     single, until_branch, until_transformation, length_cap, either,
     DEFAULT_TYPE_WEIGHTS, build_type_table, generate_invalid,
 )
@@ -160,7 +160,6 @@ def _build_batches_iter(cfg, seed):
     # reproduced from the config it names (scripts/record_corpus.py copies it
     # into the run directory).
     chain_rate = dist.get('chain', {}).get('rate', 0.0)
-    partner_rate = dist.get('partners', {}).get('rate', 0.0)
     # A scoring corpus executes every row at the fixed held-out set, unaimed.
     aim_fraction = dist.get('aim', {}).get('fraction', 0.0)
     aim = None
@@ -192,10 +191,6 @@ def _build_batches_iter(cfg, seed):
         batch_size=cfg.batch_size,
         draw_anchors=draw_anchors,
         aim=aim,
-        partner_rate=partner_rate,
-        partner_sampler=lambda: sample_chunk_partner_pair(
-            rng, rule.max_len, dest_regs, dist.get('partners', {}).get('rewrites'),
-            dist.get('partners', {}).get('mined')),
         invalid_rate=inv_rate, invalid_provider=invalid_provider,
         max_invalid_window=cfg.max_invalid_window,
         max_chunk_len=rule.max_len,
@@ -526,13 +521,13 @@ def main():
     g.add_argument('--max-invalid-window', type=int, default=32,
                    help='Token-length cap on injected invalid windows.')
     # The corpus's composition — opcode mix, exclude_x0_dest, and the
-    # invalidity / chain / partners / aim blocks — lives here and ONLY here. There
+    # invalidity / chain / degenerate / aim blocks — lives here and ONLY here. There
     # is deliberately no CLI override for any of those rates: a corpus is one
     # reviewable file, which is what lets a run record what it trained on
     # (scripts/record_corpus.py).
     g.add_argument('--config', type=str, default=None,
                    help='JSON corpus config: opcode mix + exclude_x0_dest + '
-                        'invalidity / chain / partners / aim blocks. Unset: the '
+                        'invalidity / chain / degenerate / aim blocks. Unset: the '
                         'built-in DEFAULT_DISTRIBUTION.')
 
     # Pool + mux flags.

@@ -22,28 +22,28 @@ source .venv/bin/activate
 D=/home/tophy/Projects/riscv-thoughts/logs
 # The frozen lower tier. A T2 checkpoint is only interchangeable with others
 # trained on the SAME T1, so a cell that changes this must be named for it.
-T1=${T1:-runs/t1_setvp_500k/encoder.pt}
+T1=${T1:-runs/t1_anchor_degen_500k/encoder.pt}
 # VP = vp-head hidden layers (residual blocks with LayerNorm). The head must
 # EVALUATE the chunk's function at the anchor points, so its capacity is a
 # confound in every vp number (METRICS.md). STEPS=1000000 is the cell a
 # configuration is judged at (EXPERIMENT_LOG, finding 39).
 LEN=${LEN:-2} DOUT=${DOUT:-512} STEPS=${STEPS:-1000000} OC=${OC:-4} VP=${VP:-12}
 NPOOL=${NPOOL:-16}
-# Weight of the behavioral distance term on the essence (0 = off); its
-# equivalent pairs come from the corpus's partner chunk pairs.
+# Weight of the behavioral distance term on the essence (0 = off): every two
+# rows' essence distance held to how differently they behave.
 DIST=${DIST:-1.0}
 # Weight of the behaviour anchor on the essence (0 = off): an absolute target
 # computed from the chunk's register file at the witness states.
-ANCHOR=${ANCHOR:-0}
+ANCHOR=${ANCHOR:-1.0}
 # Local generator workers; with REMOTE_GEN set, generation runs on odin's pool
 # instead (LOCAL_GEN local workers beside it, PORT its link).
 GEN=${GEN:-26}
 REMOTE_GEN=${REMOTE_GEN:-} LOCAL_GEN=${LOCAL_GEN:-0} PORT=${PORT:-6464}
 # The corpus is ONE file: opcode mix, exclude_x0_dest, and the invalidity /
-# chain / partners / aim blocks all live in it, and no flag can override any of
+# chain / degenerate / aim blocks all live in it, and no flag can override any of
 # them. A sweep over corpus composition is therefore a config per arm, and the
 # run directory is named after the config so two arms cannot collide.
-CONFIG=${CONFIG:-configs/instr_alu_writers_chain010_rewrites025_minedlive025_aim050.json}
+CONFIG=${CONFIG:-configs/instr_alu_writers_chain010_degen025_aim050.json}
 # The instruction-stream seed. Re-running a cell without changing it redraws
 # the SAME corpus and measures initialization variance only, so a replicate
 # needs GEN_SEED (METRICS.md, null interventions).

@@ -59,12 +59,11 @@ python -m datagen --gen-count 0`.)
 Generation flags are first-class — there is no `--` separator.
 
 Two cells are the whole catalogue: the T2 cell below ("Current T2 config") and
-the T1 cell after it ("T1 config"). T1 generates locally. T2's searched
-partner pairs need more CPU than the local cores have, so its cell fronts the
-trainer with `multinode_gen.sh`, which generates on odin and locally at once
-(see "Multinode / remote generation"); it takes the generation flags as env
-vars, with the same `| trainer` tail. `--count N` emits exactly N batches, then
-closes stdout and reaps the whole worker pool.
+the T1 cell after it ("T1 config"). Both generate locally and keep the GPU
+saturated; to generate on odin instead, front the trainer with
+`multinode_gen.sh` (see "Multinode / remote generation"), which takes the
+generation flags as env vars, with the same `| trainer` tail. `--count N`
+emits exactly N batches, then closes stdout and reaps the whole worker pool.
 
 `--n-steps` only shapes the cosine-LR schedule and the ETA display — it is NOT a
 hard step cap. Training runs until stdin EOF (`add_common_train_args`,
@@ -78,27 +77,26 @@ prediction reads the essence, at every tier (RISCV_DESIGN, "Value prediction
 reads the essence").
 
 ```bash
-RULE="cap=$LEN" CONFIG=configs/instr_alu_writers_chain010_rewrites025_minedlive025_aim050.json \
-    REMOTE_GEN=56 LOCAL_GEN=5 ./multinode_gen.sh "$STEPS" \
+python -m datagen --rule "cap=$LEN" --batch-size 384 --n-states 8 \
+    --config configs/instr_alu_writers_chain010_degen025_aim050.json \
+    --gen-count 26 --count "$STEPS" \
   | python scripts/train_t2_encoder.py --t1-model runs/t1_anchor_degen_500k/encoder.pt \
     --d-out 512 --d-event 16 --op-cell-depth 4 --vp-head-depth 12 \
-    --n-pool-heads 16 --route binding --distance-weight 1.0 \
+    --n-pool-heads 16 --route binding --distance-weight 1.0 --anchor-weight 1.0 \
     --n-steps "$STEPS" --out-dir "$OUT"
 ```
 
-T2 trains at `LEN=2`, `STEPS=3000000` on the chain-rate-0.10 corpus with half
-of every batch partner pairs — half of those rewrites, half searched for and
-proved fresh, each drawn at most twice — and aimed anchors, with the
-behavioral distance term (EXPERIMENT_LOG, "The register frame", finding 61),
-and a twelve-layer vp head (every vp head is a residual stack with LayerNorm; a
+T2 trains at `LEN=2`, `STEPS=1000000` on the chain-rate-0.10 corpus with
+degenerate operands and chunk shapes, aimed anchors and no partner pairs,
+with the behavioral distance term and the behaviour anchor (EXPERIMENT_LOG,
+"The behaviour anchor", finding 67), and a twelve-layer vp head (every vp head is a residual stack with LayerNorm; a
 plain Linear+ReLU stack cannot evaluate a composed chunk exactly even from a
 perfect description, EXPERIMENT_LOG, "T2 faithfulness", finding 34). The
-chain rate is necessary for the composed slots (finding 30). Mining is
-CPU-heavy, so generation runs on odin (`REMOTE_GEN=56`, past which its rate
-falls) with 5 local workers; the cell is GPU-bound at about 28 ms/step, about
-24 h for 3M steps. At 1M steps the same cell fails about four times as many
-held-out triples as at 3M (findings 60 and 61), so compare cells at equal
-steps. It is graded on the
+chain rate is necessary for the composed slots (finding 30). The cell is
+GPU-bound at 30–35 ms/step with 26 local generator workers, about 9 h for 1M
+steps. Value prediction still improves past 1M steps (a T2 fails about four
+times as many held-out triples at 1M as at 3M, findings 60 and 61), so
+compare cells at equal steps. It is graded on the
 unmodified `instr_alu_writers.json`, the population the model will actually
 meet.
 
@@ -226,7 +224,7 @@ set instead; for scoring corpora only), `--max-invalid-window`
 (unset → the built-in `DEFAULT_DISTRIBUTION`), `--seed` (0; worker i
 gets seed+i). **A corpus's composition is settable only in the config file**:
 the opcode mix, `exclude_x0_dest`, and the `invalidity` / `chain` /
-`partners` / `aim` blocks have no CLI override, so the file a run names
+`degenerate` / `aim` blocks have no CLI override, so the file a run names
 describes the corpus completely. There is **no `--n-batches`** — generation is
 infinite; bound the total with `--count N`.
 
@@ -317,7 +315,7 @@ by cmdline).
 
 **A config file IS a corpus definition, and nothing outside it can change
 one.** It carries the opcode-category mix (weights must sum to 1.0) plus the
-optional `invalidity`, `chain`, `partners`, `aim` and `exclude_x0_dest` keys,
+optional `invalidity`, `chain`, `degenerate`, `aim` and `exclude_x0_dest` keys,
 and no CLI flag or env var overrides any of them. So a sweep over corpus
 composition is a file per arm — each arm reviewable in a diff, and each run
 able to record what it was trained on (see "What a run records about its
@@ -325,13 +323,13 @@ corpus"). Validation: `validate_distribution` (`datagen/generate.py`); the
 accepted non-opcode keys are `_CONFIG_EXTRA_KEYS` and an unknown key is a hard
 error.
 
-Six configs exist. Add one when a run needs a corpus none of them describes,
+Four configs exist. Add one when a run needs a corpus none of them describes,
 and delete it once nothing runs it — an unused config is a corpus nobody can
 attribute a result to.
 
 - `instr_alu_writers.json` — **the corpus every model is scored on** (the
   held-out corpora under `runs/eval/` are drawn from it). R/I-type ALU only
-  (0.55 / 0.45) + `exclude_x0_dest: true`. No invalidity, partners,
+  (0.55 / 0.45) + `exclude_x0_dest: true`. No invalidity, degenerate,
   chain or aim → a clean, all-valid, always-register-writing corpus. Every
   chunk is pure ALU, so `cap=N` and `branch+cap=N` behave identically here and
   the scripts use plain `cap=N`.
@@ -347,32 +345,19 @@ attribute a result to.
   (`datagen/aim.py`); without it the distance term's T1 fails comparisons
   near their immediate (finding 42). A scoring corpus (`--heldout-anchors`)
   is never aimed.
-- `instr_alu_writers_chain010_degen025_aim050.json` — **the pair-free T2
-  corpus** (phase 17): chain rate 0.10 and the T1 corpus's two blocks, no
-  partner pairs.
-- `instr_alu_writers_chain010_rewrites050_aim050.json` — **T2's rewrite-only
-  corpus**, finding 50's. The writers corpus plus three blocks. `chain: {rate: 0.10}`: a
-  uniform register draw leaves only ~4.7% of two-instruction chunks with the
-  second reading the first's result, and that scarcity — not any architectural
-  limit — is what held the composed-slot value prediction down (EXPERIMENT_LOG,
-  "T2 faithfulness", finding 30). `chain.rate` rewrites that fraction of chunks
-  so each instruction reads its predecessor's result, leaving every opcode
-  untouched, which lifts composed chunks to roughly `rate + (1-rate)*0.047` of
-  rows (counted over 20 batches of `cap=2`: 4.8% of rows composed at rate 0,
-  15.4% at rate 0.10). `partners: {rate: 0.5}`: half of every batch is partner
-  pairs from `sample_chunk_partner_pair`, every rewrite (commutative swap,
-  respelling, fold, cancellation, reassociation, a same-value write against
-  its absence) embedded in random context; a partner mix that leaves a rewrite
-  out lets its collapse lapse (finding 47). `aim: {fraction: 0.5}`: half of
-  every row's anchor states aimed, as for T1.
-- `instr_alu_writers_chain010_rewrites025_minedlive025_aim050.json` — **T2's
-  training corpus** (finding 61). The same mix with every mined pair searched
-  for and proved fresh (`partners.mined`;
-  `datagen.mine.sample_pooled_pair`), each drawn `reuse: 2` times from a
-  rolling 64-pair pool taken in turn, renamed each draw, so no batch repeats a
-  pair. A mined pair costs about 21 ms on an idle core; odin's pool at 56
-  workers and 5 local workers keep the GPU fed at about 28 ms/step. Mining needs
-  z3-solver in the venv on every generating host (odin's included).
+- `instr_alu_writers_chain010_degen025_aim050.json` — **T2's training
+  corpus** (finding 67). The T1 corpus's two blocks plus `chain: {rate:
+  0.10}`: a uniform register draw leaves only ~4.7% of two-instruction chunks
+  with the second reading the first's result, and that scarcity — not any
+  architectural limit — is what held the composed-slot value prediction down
+  (EXPERIMENT_LOG, "T2 faithfulness", finding 30). `chain.rate` rewrites that
+  fraction of chunks so each instruction reads its predecessor's result,
+  leaving every opcode untouched (4.8% of `cap=2` rows composed at rate 0,
+  15.4% at 0.10). On chunks the degenerate block also ties a quarter of them,
+  after chaining, by one later instruction taking an earlier one's opcode,
+  overwriting its register or taking a related immediate
+  (`datagen.generate.degenerate_chunk`): the fold and cancellation shapes,
+  3.5% of chunks against 0.5% without it (finding 66). No partner pairs.
 - `instr_alu_writers_chain100.json` — **a scoring corpus for composed slots,
   never trained on.** The writers corpus at `chain.rate` 1.0, so every
   two-instruction chunk's second instruction reads the first's result. A
@@ -458,12 +443,6 @@ by its directory name.
   idle generators is dispatch-bound; an idle trainer with pegged generators is
   data-starved.
 
-  **Mining partner pairs online is memory-bandwidth-bound on odin.** One
-  mined pair takes about 21 ms on an idle core; odin's total rate rises
-  linearly to about 32 concurrent workers, peaks near 1,340 pairs/s at 48–64,
-  and falls beyond (about 1,130 at 120): past the peak each extra worker
-  slows every other. A mined corpus runs with `REMOTE_GEN` near 56, not 124.
-
   **Local and remote workers draw disjoint seeds.** Worker i of a pool
   draws `seed + i`; the remote pool starts at `GEN_SEED` and the local pool
   at `GEN_SEED + REMOTE_GEN` (`multinode_gen.sh`). With both started at
@@ -487,11 +466,11 @@ by its directory name.
   script exits without it, because a corpus is one named file. No env var sets
   an augmentation rate: those are the config's. Pipe it straight to a trainer:
   ```bash
-  RULE="cap=2" CONFIG=configs/instr_alu_writers_chain010_rewrites050_aim050.json \
+  RULE="cap=2" CONFIG=configs/instr_alu_writers_chain010_degen025_aim050.json \
     ./multinode_gen.sh 1000000 \
     | python scripts/train_t2_encoder.py --t1-model runs/t1_anchor_degen_500k/encoder.pt \
       --d-out 512 --d-event 16 --op-cell-depth 4 --vp-head-depth 12 \
-      --n-pool-heads 16 --route binding --distance-weight 1.0 \
+      --n-pool-heads 16 --route binding --distance-weight 1.0 --anchor-weight 1.0 \
       --n-steps 1000000 --out-dir "$OUT"
   ```
 

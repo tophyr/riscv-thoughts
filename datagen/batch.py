@@ -35,7 +35,8 @@ from .compare import (
     n_positions, placements, precompute_chunk,
 )
 from .generate import (
-    chain_group, collect_groups, degenerate_operands, random_instruction,
+    chain_group, collect_groups, degenerate_chunk, degenerate_operands,
+    random_instruction,
 )
 
 
@@ -677,7 +678,9 @@ def generate_chunks(rule, rng, *, opcode_table=None, dest_regs=None,
     density of dataflow-composed chunks above the ~4.7% a uniform register
     draw gives. Opcodes are untouched, so the config's opcode distribution
     holds either way. degenerate_rate gives that fraction of instructions
-    one degenerate operand (`degenerate_operands`).
+    one degenerate operand (`degenerate_operands`) and, after chaining, that
+    fraction of chunks one instruction tied to an earlier one
+    (`degenerate_chunk`).
     """
     instr_iter = _yield_random_instructions(rng, opcode_table=opcode_table,
                                             dest_regs=dest_regs)
@@ -687,11 +690,12 @@ def generate_chunks(rule, rng, *, opcode_table=None, dest_regs=None,
     for group in collect_groups(instr_iter, rule):
         if chain_rate > 0 and rng.random() < chain_rate:
             group = chain_group(group, rng)
+        if degenerate_rate > 0 and rng.random() < degenerate_rate:
+            group = degenerate_chunk(group, rng)
         yield _make_valid_chunk(group)
 
 
 def collect_into_batches(chunks_iter, *, batch_size, draw_anchors, aim=None,
-                         partner_rate=0.0, partner_sampler=None,
                          invalid_rate=0.0, invalid_provider=None,
                          max_invalid_window=None,
                          max_chunk_len):
@@ -703,13 +707,6 @@ def collect_into_batches(chunks_iter, *, batch_size, draw_anchors, aim=None,
 
     Each batch ends up with `n_invalid = round(batch_size * invalid_rate)`
     invalid rows + `batch_size - n_invalid` valid rows.
-
-    partner_rate>0 makes that fraction of each batch pairs of rows computing
-    one function, two different spellings each, drawn by `partner_sampler()`
-    -> (list[Instruction], list[Instruction]), each at most max_chunk_len
-    long: the equivalent pairs the collapse objective needs, which a naturally
-    drawn batch almost never holds. The rest of the valid rows come from
-    `chunks_iter`.
 
     Every rule (single → T1, multi-instr → T2) ships the value targets via
     build_targets (the T1/T2 unification).
@@ -730,12 +727,8 @@ def collect_into_batches(chunks_iter, *, batch_size, draw_anchors, aim=None,
     if invalid_rate > 0 and invalid_provider is None:
         raise ValueError('invalid_rate > 0 requires invalid_provider')
 
-    if partner_rate > 0 and partner_sampler is None:
-        raise ValueError('partner_rate > 0 requires partner_sampler')
-
     n_invalid = int(round(batch_size * invalid_rate))
-    n_pairs = int(round(batch_size * partner_rate / 2))
-    n_valid = batch_size - n_invalid - 2 * n_pairs
+    n_valid = batch_size - n_invalid
 
     # Fixed-shape upper bounds derived from max_chunk_len. Length variation
     # produces smaller actual shapes, which get padded up to these targets.
@@ -753,9 +746,7 @@ def collect_into_batches(chunks_iter, *, batch_size, draw_anchors, aim=None,
             buf = buf[n_valid:]
             invalids = [_make_invalid_chunk(invalid_provider())
                         for _ in range(n_invalid)]
-            partners = [_make_valid_chunk(instrs) for _ in range(n_pairs)
-                        for instrs in partner_sampler()]
-            mixed = valid + partners + invalids
+            mixed = valid + invalids
             aux, out_values, in_role_values, out_regs_valid = build_targets(
                 mixed, draw_anchors=draw_anchors,
                 max_n_instrs=target_max_n_instrs, aim=aim)

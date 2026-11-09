@@ -638,31 +638,23 @@ written-only registers' distance from their old values, measured at the
 canonical placement only. `probes/target_vs_ideal.py` measures the target
 against d\* (EXPERIMENT_LOG, "The register frame", finding 52).
 
-Equivalent pairs are rare in a naturally drawn batch, so the pairwise term
-alone needs a fraction of each batch to be **partner pairs**: two different
-spellings of one function on the same registers; the behaviour anchor (below)
-needs none, and the T1 is trained without them. For single instructions they come from a curated list of
-single-instruction equivalence classes (`MANIFEST`), merged into groups by the
-function computed
-(`datagen.generate.PARTNER_GROUPS`); for chunks, each pair is one rewrite —
-a commutative swap, a respelling within such a group, a fold of two literals,
-a cancelling pair, a reassociation, or a same-value write against its absence
-— embedded in random context whose registers it reads half the time, so
-every operand context is drawn (`sample_chunk_partner_pair`). The test suite
-checks every group and every rewrite on the emulator
-(`datagen/tests/test_generate.py`). A list of rewrites can only teach the
-equivalences someone wrote down, so a share of the chunk pairs is found by
-search instead (`datagen/mine.py`): a random two-instruction chain writing one
-register, against every single ALU instruction computing that register from
-the chain's inputs, a match at 256 states proved equal on every register file
-by the z3 solver (`datagen/prove.py`). Each searched pair is drawn a bounded
-number of times and then replaced (`partners.mined.reuse`), so the pairs are
-not a fixed set. The mix carries every rewrite at once: a
-collapse lapses when its pairs leave the mix, and a rewrite never trained
-collapses only partly (EXPERIMENT_LOG, "The register frame", findings 47–50).
-The term sits on the essence, where the requirement is stated;
-its gradient reaches the op-cell through the pool, which is pushed to fold a
-computation wherever that is the only way two essences can meet.
+The pairwise term pulls together only the equivalent pairs a batch holds,
+and a naturally drawn batch almost never holds one: two spellings of one
+function rarely meet, and the term cannot make them coincide by triangulation
+through the rows they do meet, because it leaves its distortion on far pairs.
+Feeding it **partner pairs** — two spellings of one function placed in the
+batch side by side — collapses exactly the families the pairs are drawn
+from, and a collapse lapses when its pairs leave the mix (EXPERIMENT_LOG,
+"The register frame", findings 47–50, 53 and 56). Collapse is therefore not
+trained by pairing, but by the behaviour anchor below. The pair generators
+remain as the probes' and tests' fixtures for building equivalent pairs: for
+single instructions, a curated list of equivalence classes (`MANIFEST`)
+merged into groups by the function computed (`datagen.generate.PARTNER_GROUPS`);
+for chunks, one rewrite — a commutative swap, a respelling within such a
+group, a fold of two literals, a cancelling pair, a reassociation, or a
+same-value write against its absence — embedded in random context whose
+registers it reads half the time (`sample_chunk_partner_pair`), each checked
+on the emulator (`datagen/tests/test_generate.py`).
 
 **The behaviour anchor: an absolute target with no pairing.** A pairwise term
 pulls together only the equivalent pairs a batch holds, so collapse reaches
@@ -688,12 +680,21 @@ shift of 0, 1 or 31, an x0 source, an operand read twice, a destination that
 is a source — so the corpus gives a fraction of instructions one such operand
 as unpaired rows (`degenerate`, `datagen.generate.degenerate_operands`),
 naming no equivalence (EXPERIMENT_LOG, "The behaviour anchor", finding 64).
+The same holds for chunk shapes: folds and cancellations need a later
+instruction overwriting what an earlier one wrote, with its opcode and an
+immediate related to its own, which independent draws almost never make, so
+the same block ties a fraction of chunks that way (`degenerate_chunk`;
+findings 66 and 67). Collapse then reaches compositions no training row
+pairs, because every chunk the corpus shows carries an absolute target and
+the op-cell learns from all of them what an instruction does to a
+description.
 
 An instruction described as a linear operator on a learned value embedding
 would make composition a matrix product and carry folds to pairs never
-shown, but no compact embedding makes the ALU linear: addition is linear on
-Fourier phases and bitwise operations on bits, and only the whole
-2³²-dimensional function space is closed under both (findings 62 and 63).
+shown, but no compact embedding makes the ALU linear: addition alone acts
+linearly on 2 dimensions and bitwise operations alone on 32, but an
+embedding on which both act as matrices and which tells every value apart
+needs 2³¹ (EXPERIMENT_LOG, "The behaviour anchor", findings 62 and 63).
 The anchor keeps the property that mattered, a description fixed by the
 function, without the linearity.
 
@@ -1022,8 +1023,8 @@ inversion, free verification.
 
 Does the compressor correctly handle transformation types not seen
 during training?
-- Withhold one kind of partner pair (see "Collapse") from training
-- Evaluate collapse on the withheld kind
+- Train with no equivalent pair of any kind (see "Collapse")
+- Evaluate collapse on every equivalence class
 - If the compressor maps unseen equivalence types to the same point,
   it has learned execution semantics, not transformation patterns.
 

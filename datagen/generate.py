@@ -153,10 +153,9 @@ _CATEGORY_OPS = {
     'JALR': ['JALR'],
 }
 
-_CONFIG_EXTRA_KEYS = {'invalidity', 'exclude_x0_dest', 'chain', 'partners',
-                      'aim', 'degenerate'}
+_CONFIG_EXTRA_KEYS = {'invalidity', 'exclude_x0_dest', 'chain', 'aim',
+                      'degenerate'}
 _AIM_KEYS = {'fraction'}
-_PARTNERS_KEYS = {'rate', 'rewrites', 'mined'}
 _CHAIN_KEYS = {'rate'}
 _INVALIDITY_KEYS = {'rate', 'types'}
 
@@ -167,17 +166,10 @@ def validate_distribution(dist):
     Required: opcode-category keys with weights summing to 1.0.
     Optional: 'invalidity' sub-dict {'rate': float, 'types': {name: w}}
               for invalid-window injection.
-    Optional: 'partners' sub-dict {'rate': float, 'rewrites': [str],
-              'mined': {'fraction': float, 'exclude': [str], 'reuse': int}}:
-              the fraction of each batch made of equivalent pairs; for chunks
-              the rewrites drawn from (`_REWRITES`; all of them when absent),
-              and the fraction of pairs found instead by search and proved —
-              each mined fresh and drawn at most `reuse` times from a rolling
-              pool, renamed per draw (`datagen.mine.sample_pooled_pair`), no
-              opcode of `exclude` in it.
     Optional: 'degenerate' sub-dict {'rate': float}: the fraction of
               instructions given one degenerate operand
-              (`degenerate_operands`).
+              (`degenerate_operands`), and of multi-instruction chunks given
+              one instruction tied to an earlier one (`degenerate_chunk`).
     Optional: 'aim' sub-dict {'fraction': float}: the fraction of each
               row's anchor states aimed at its boundaries (`datagen.aim`).
     """
@@ -199,28 +191,6 @@ def validate_distribution(dist):
         if 'rate' in ch and not (0 <= ch['rate'] <= 1):
             raise ValueError(
                 f"chain.rate must be in [0,1], got {ch['rate']}")
-    if 'partners' in dist:
-        pa = dist['partners']
-        if not isinstance(pa, dict):
-            raise ValueError("'partners' must be a dict")
-        pa_unknown = set(pa.keys()) - _PARTNERS_KEYS
-        if pa_unknown:
-            raise ValueError(f'Unknown partners keys: {pa_unknown}')
-        if 'rate' in pa and not (0 <= pa['rate'] <= 1):
-            raise ValueError(
-                f"partners.rate must be in [0,1], got {pa['rate']}")
-        bad = set(pa.get('rewrites', [])) - set(_REWRITES)
-        if bad:
-            raise ValueError(f'Unknown partner rewrites: {bad}')
-        mi = pa.get('mined')
-        if mi is not None:
-            if not isinstance(mi, dict) or set(mi) - {'fraction', 'exclude', 'reuse'}:
-                raise ValueError("partners.mined must be {'fraction': float, "
-                                 "'exclude': [opcode], 'reuse': int}")
-            if int(mi.get('reuse', 1)) < 1:
-                raise ValueError(f"partners.mined.reuse must be >= 1, got {mi['reuse']}")
-            if not 0 <= mi.get('fraction', 1.0) <= 1:
-                raise ValueError(f"partners.mined.fraction must be in [0,1], got {mi['fraction']}")
     if 'degenerate' in dist:
         dg = dist['degenerate']
         if not isinstance(dg, dict) or set(dg) - {'rate'}:
@@ -794,21 +764,15 @@ def _rewrite_pair(rng, max_len, pool, rewrites):
     return prefix + x + suffix, prefix + y + suffix
 
 
-def sample_chunk_partner_pair(rng, max_len, dest_regs=None, rewrites=None, mined=None):
+def sample_chunk_partner_pair(rng, max_len, dest_regs=None, rewrites=None):
     """Two different spellings of one register function, each a chunk of at
-    most `max_len` instructions: (list[Instruction], list[Instruction]). At
-    max_len 1 it is `sample_partner_pair`; otherwise, with probability
-    mined['fraction'], a pair found by search and proved
-    (`datagen.mine.sample_pooled_pair`),
-    else one rewrite of `rewrites` (default every one of `_REWRITES`)
-    embedded in random context (`_rewrite_pair`)."""
+    most `max_len` instructions: (list[Instruction], list[Instruction]), the
+    equivalent pairs the probes and tests check collapse on. At max_len 1 it
+    is `sample_partner_pair`; otherwise one rewrite of `rewrites` (default
+    every one of `_REWRITES`) embedded in random context (`_rewrite_pair`)."""
     if max_len == 1:
         x, y = sample_partner_pair(rng, dest_regs)
         return [x], [y]
-    if mined is not None and max_len >= 2 and rng.random() < mined.get('fraction', 1.0):
-        from .mine import sample_pooled_pair
-        return sample_pooled_pair(rng, frozenset(mined.get('exclude', ())),
-                                  int(mined.get('reuse', 1)))
     pool = list(dest_regs) if dest_regs is not None else list(range(1, 32))
     return _rewrite_pair(rng, max_len, pool, rewrites or _REWRITES)
 
@@ -951,6 +915,52 @@ def degenerate_operands(instr, rng):
         pool = _DEGENERATE_SHAMTS if op in _SHIFT_I_OPS else _DEGENERATE_IMMS
         a[2] = int(pool[int(rng.integers(len(pool)))])
     return Instruction(op, *a)
+
+
+def _format(op):
+    """Which operand layout `op` takes: R-type, a shift by an amount, or an
+    I-type with a 12-bit immediate; one opcode replaces another only within
+    one."""
+    return 'R' if op in R_TYPE else ('SH' if op in _SHIFT_I_OPS else 'I')
+
+
+def degenerate_chunk(group, rng):
+    """`group` with one later instruction k tied to an earlier one j: any of
+    k takes j's opcode, k overwrites the register j wrote and k reads, and
+    k's immediate is j's equal, negated or off by one (a shift amount equal
+    or off by one). These are the shapes folds and cancellations take, which
+    independent draws almost never make; the edit names no equivalence.
+    Groups of one instruction are returned unchanged."""
+    if len(group) < 2:
+        return group
+    out = list(group)
+    k = int(rng.integers(1, len(out)))
+    j = int(rng.integers(0, k))
+    first, (op, a) = out[j], (out[k].opcode, list(out[k].args))
+    if not (first.opcode in R_TYPE or first.opcode in I_TYPE) or not (op in R_TYPE or op in I_TYPE):
+        return out
+    same = _format(first.opcode) == _format(op)
+    reads = {a[1]} | ({a[2]} if op in R_TYPE else set())
+    edits = ((['repeat'] if same and first.opcode != op else [])
+             + (['overwrite'] if first.args[0] != 0 and first.args[0] in reads else [])
+             + (['imm'] if same and op in I_TYPE else []))
+    if not edits:
+        return out
+    # Each applicable edit independently, at least one: a cancellation needs
+    # all three on one instruction.
+    pick = [e for e in edits if rng.random() < 0.5] or [edits[int(rng.integers(len(edits)))]]
+    if 'repeat' in pick:
+        op = first.opcode
+    if 'overwrite' in pick:
+        a[0] = first.args[0]
+    if 'imm' in pick:
+        m = first.args[2]
+        if _format(op) == 'SH':
+            a[2] = int(np.clip(m + int(rng.integers(-1, 2)), 0, 31))
+        else:
+            a[2] = int(np.clip((m, -m, m + 1, m - 1)[int(rng.integers(4))], -2048, 2047))
+    out[k] = Instruction(op, *a)
+    return out
 
 
 def chain_group(group, rng):

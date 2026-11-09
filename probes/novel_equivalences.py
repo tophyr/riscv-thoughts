@@ -5,9 +5,8 @@ The partner rewrites (`datagen.generate._REWRITES`: commutative swap,
 respelling within a T1 partner group, ADDI/XORI fold, ADDI/XORI cancellation,
 reassociation, identity write) each make two chunks one function by one local
 edit, and a collapse learned from them alone may be a collapse of the edits.
-Every class here is an equivalence no rewrite produces — the mined pairs
-(`datagen.mine`) do draw them unless the config excludes their opcodes — each
-against a near-miss — the same second spelling with one immediate moved — so a class is
+Every class here is an equivalence no rewrite produces, each against a
+near-miss — the same second spelling with one immediate moved — so a class is
 read as its equivalent distance beside its near-miss distance:
 
   andi_fold     ANDI t,a,k1 ; ANDI t,t,k2       vs  ANDI t,a,k1&k2

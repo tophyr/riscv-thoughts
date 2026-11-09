@@ -360,13 +360,12 @@ def test_every_augmentation_rate_comes_from_the_config_alone():
     which is what makes the config a run copies into its directory
     (scripts/record_corpus.py) a complete description of what it trained on."""
     from datagen.generate import load_distribution, validate_distribution
-    d = load_distribution('configs/instr_alu_writers_chain010_rewrites050_aim050.json')
+    d = load_distribution('configs/instr_alu_writers_chain010_degen025_aim050.json')
     assert d['chain']['rate'] == 0.10
     validate_distribution(dict(d))
     # a corpus with no chain block chains nothing
     plain = load_distribution('configs/instr_alu_writers.json')
     assert plain.get('chain', {}).get('rate', 0.0) == 0.0
-    assert plain.get('partners', {}).get('rate', 0.0) == 0.0
     assert plain.get('invalidity', {}).get('rate', 0.0) == 0.0
 
 

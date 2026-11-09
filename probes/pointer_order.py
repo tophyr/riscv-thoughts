@@ -126,7 +126,7 @@ def targets(pairs):
     return np.sqrt(2.0 * np.array(out))
 
 
-dist = load_distribution('configs/instr_alu_writers_chain010_rewrites025_minedlive025_aim050.json')
+dist = load_distribution('configs/instr_alu_writers_chain010_degen025_aim050.json')
 gen = generate_chunks(length_cap(2), rng, opcode_table=build_opcode_table(dist),
                       dest_regs=list(range(1, 32)), chain_rate=0.1)
 two = []
