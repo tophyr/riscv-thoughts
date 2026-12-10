@@ -111,55 +111,103 @@ that pulls those together is a worse failure than loose collapse (METRICS.md).
 
 In order. Tasks 1 and 2 are required for the MVP.
 
-### 1. Collapse from the function at T2, with no pairs
+### 1. Φ as the space: an expectation over fresh states, calibrated at short range
 
-A pairwise term collapses only the families its partner pairs draw (finding
-56). Describing instructions as linear operators would carry folds to pairs
-never shown, but no compact value embedding makes the ALU linear, and a
-learned approximate one is not exact (EXPERIMENT_LOG, "The behaviour
-anchor", findings 62 and 63). The behaviour anchor gives each function one
-target with no pairing (RISCV_DESIGN.md, "Collapse"), and a T1 trained with
-it and no partner pairs is exact and collapses as tightly as the paired T1
-(findings 64 and 65).
+**The goal of this task, in the user's words:** a representation of "what
+does this graph compute" that links every instance — every spelling, every
+dataflow shape — of one function to one point, with distances between
+functions set by how differently they behave. Value prediction makes the
+essence *sufficient* (distinct functions stay decodable); the behaviour
+anchor Φ makes it *behavioural* (a function of what the chunk does, not how
+it is spelled). Φ assigns a **point per function**, not a region: equivalent
+spellings share it, and similar functions (`ADDI 100`, `ADDI 101`) are
+nearby points. Structural equivalences (rename, reorder, dead code) are the
+encoder's by construction; Φ handles the rest.
 
-A T2 over it, also with no partner pairs, with the chunk-level degenerate
-edits (`degenerate_chunk`), collapses every probed class at 1M steps —
-finding 53's classes 0.030–0.069, the shift folds among them — at vp
-99.5638%, equal to the paired T2 at the same budget (findings
-66 and 67). What is open:
+**A constraint the user set.** Do not define Φ by a fixed sample of the input
+space: a record at fixed witness states gives functions that agree on them
+one target and turns a comparison's threshold into a staircase (EXPERIMENT_LOG,
+"The behaviour anchor", finding 70).
 
-- **The aliasing control.** It holds `x+x` against `x+y` at 0.727 where the
-  behaviour target puts it at a chord of 1.02, and the paired T2 at 0.811
-  (finding 67). The essence follows Φ, and grading Φ with the distance term
-  does not move it (finding 68), nor does a third of the anchor's weight
-  (finding 69), nor Φ reading only each position's change (finding 71).
-- **Threshold resolution.** The distance target and the anchor see a
-  comparison's threshold only through the 64 witness states, about 52 of
-  whose values fall inside the 12-bit immediate range, so `SLTI k` against
-  `k+16` reads 0.003 or 0.12 depending on whether a witness value lies
-  between, and `k+16` can sit closer to `k` than `k+1` does (finding 70).
-  Value prediction separates functions inside such a cell but does not grade
-  them.
-- **The planned fix for both: Φ as an expectation over fresh states.** Φ
-  reads the 64 fixed witness states as one fingerprint, so those states set
-  both its identity cells and its distances. Instead, Φ averages a learned
-  per-state encoding of (inputs, outputs) over states drawn fresh and
-  unaimed for every row. Its expected value depends only on the function, so
-  equivalent chunks keep one target in expectation, and with a bounded
-  encoding two functions' targets differ by at most a multiple of the
-  probability they disagree, so every threshold is graded. The cost is noise:
-  each row's target is a 64-sample estimate. It needs a new batch field (each
-  row's register file at its own unaimed states under every placement), so
-  the RVT format changes and both tiers retrain.
-- **The step budget.** At 3M steps the paired T2 reached 99.8965%; the
-  pair-free cell has not been run past 1M. Held until the aliasing test
-  settles the cell's configuration.
+**The design** (RISCV_DESIGN.md, "Collapse"; finding 80). Φ is an
+importance-weighted expectation over 256 anchor states drawn fresh for each
+row, of a relational encoding of each state's outputs against its inputs, 64
+wide. The distance term acts on Φ only, as two means: every two real rows
+(long range), and each row against its 16 neighbours, near copies only Φ sees,
+recorded at the row's own states (short range). The same vp head decodes Φ's
+point and the essence; the essence is held by the anchor and vp alone. 128 real
+rows per batch, learning rate and warmup scaled with it, compared at equal rows
+seen. Frozen T1 `runs/t1_anchor_nb16_s256_b128`; the commands are the
+`datagen` skill's and `scripts/run_t2.sh`'s defaults.
+
+**Where it stands** (finding 80, at the rows seen of finding 67's 300k):
+vp 97.57% against finding 67's 98.10%, three-input outputs 81.2% (finding 67:
+73.5%), near-misses separated, aliasing control 0.834 (target 1.02). The
+two-instruction shift folds are undertrained — the essence decodes them 22–46%
+of the time and sits 0.5 from Φ's point, which decodes them 94–100% — and
+their equivalent pairs (0.51–0.54) sit close to their near-misses (0.78).
+Value prediction and the anchor agree on these chunks (gradient cosine
++0.26), so this is training the encoder has not had, not a conflict. The run
+is resumable from 900k of its 3M schedule (`train_state.pt` in
+`runs/t2_len2_d512_b128_s3000000_dep4_vp12_pool16_dist1.0_anchor1.0_nb16_s256_alu_writers_chain010_degen025_aim050`).
+
+**Next: make Φ cheap.** A T2 step takes 77–84 ms at about 22 of the card's 24
+GiB, and sustains about 8 TFLOP/s, a tenth of the card's TF32 rate. By the
+FLOP count Φ's relational layer is about two thirds of a step's arithmetic: a
+127-to-64 projection applied to a feature tensor materialized for every row,
+neighbour, state and (output, input) pair — about 1.7 billion values per T2
+step — and built from 64-bit integer bit operations. That makes it
+memory-bound, an inference until a profile confirms it. Profile one compiled
+step (per-kernel time and memory traffic), then restructure the relational
+encoding so the full feature tensor is never materialized (narrower types, or
+building the features inside the projection's kernel), and check BF16
+autocast (branch `experiment/bf16-autocast`, untested). A restructure that
+keeps Φ's parameters lets the 900k run resume on the new code; one that
+changes them needs a new T1. Either way, show the new Φ computes the same
+function as the old on a checkpoint before using it (CLAUDE.md, "A refactor
+or vectorization keeps the math").
+
+**Open on this line, after that:**
+- **The shift folds.** Resume the run to its 3M steps (in finding 67 the shift
+  folds went from 0.19–0.42 at 300k to 0.06–0.07 at 1M), or raise the
+  fold-shaped chunks' density in the corpus — they come only from the
+  chunk-level degenerate edits. Score folds explicitly: the natural held-out
+  corpus almost never holds them, so its vp does not show them.
+- **vp to the bar** at equal rows seen: 97.57% against 98.10%.
+- **Φ reads an immediate's bits.** Every power-of-two gap reads 0.59–0.67
+  whatever its size (`ADDI` 512 against a target of 1.06), though the
+  neighbours include powers of two. Next: magnitude features beside the bits
+  in `relational_features` (a smooth scalar of output minus input, as the vp
+  head receives).
+- **Threshold grading** at T1 fell to 0.296 rank correlation
+  (`probes/threshold_grading.py`), from 0.619 before vp on Φ and the
+  neighbours; not investigated.
+- **Attribution.** Finding 80 changed four things at once against finding 79
+  (neighbours, 256 states, Φ width, batch size); bisect if a later result
+  turns on one of them.
+- **Hidden subset failures.** Natural held-out chunks rarely hold the
+  shapes the equivalence probes build, so their vp hides failures there:
+  `probes/phi_agreement.py` on finding 80's checkpoint has the two-instruction
+  shift folds at 25–44% (Φ's point decodes them) and the negation flip
+  (`SUB t,a,b ; SUB t,x0,t`) at 17% at the essence and at Φ's point alike.
+  The negation flip is not a matter of landing on Φ; not investigated.
+- **Wiring hazard.** Φ's constant tensors must be module buffers: creating
+  one inside the forward is a host copy, which the captured training step
+  forbids (the unit tests run uncaptured and miss it; a short compiled smoke
+  run catches it).
+
+**Running and scoring it.** A run directory keeps only its latest `t2.pt`,
+and `run_t2.sh` scores only at the end; to score at a stated rows-seen
+budget, copy `t2.pt` and `hparams.json` aside when the log passes that step
+(or stop the run there) and run `probes/frame_scorecard.py`,
+`probes/novel_equivalences.py` and `probes/partner_chunks.py` on the copy.
+`run_t2.sh` calls a bare `python`, so activate `.venv` before it.
 
 ### 2. Carry len=2's collapse to len=4 (milestone 3)
 
-Finding 67's cell at `LEN=4`, scored against the same guard: its aliasing
-control (0.727 against 1.249 unrelated) and near-miss distances must not fall
-with the rest. Before training:
+Task 1's cell at `LEN=4`, scored against the same guard: its aliasing
+control (0.834 against 1.265 unrelated at len 2, finding 80) and near-miss
+distances must not fall with the rest. Before training:
 
 1. **The rename in the distance target.** The target minimises over every
    mapping of one chunk's inputs onto the other's only up to 4 input

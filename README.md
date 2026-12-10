@@ -162,25 +162,27 @@ dataflow graph unchanged does, exactly and by construction: a register rename,
 reordered independent instructions, an inserted dead instruction. Everything
 that needs the op-cell to compute does not emerge by itself — a commutative
 swap among them — since value prediction alone is satisfied by any essence it
-can read. Two pressures supply it. A pairwise behavioral distance holds every
-two chunks' essences as far apart as their register files differ after them
-at shared inputs, so near-misses stay near and unrelated chunks apart; it can
-pull together only equivalent pairs a batch happens to hold. A behaviour
-anchor pulls each essence to a learned function of its register file at
-those inputs, the same point for every spelling of one function, with no
-pairing. At one instruction, trained with no equivalent pairs at all, they
-collapse every spelling group tried — copies, zero, doubling, the sign test,
+can read. A behaviour anchor supplies it: each essence is pulled to Φ, a
+learned function of what the chunk does at input states drawn fresh for it —
+the same point, in expectation, for every spelling of one function, with no
+pairing — and Φ's points are spaced by a pairwise behavioral distance, so
+near-misses stay near and unrelated chunks apart. At one instruction,
+trained with no equivalent pairs at all, the anchor and the distance collapse every spelling group tried — copies, zero, doubling, the sign test,
 constants — to within 0.006 of a point while unrelated instructions keep
 their spread, and the encoder still evaluates every held-out value exactly.
-At two instructions, also with no equivalent pairs, the same two pressures
+At two instructions, also with no equivalent pairs, the same two terms
 collapse every class tried — folds of `ANDI`, `ORI` and shift chains, a
 negation flip, doubling twice, cancellations, reassociations — to within
 0.07, against 1.25 for unrelated chunks, with value prediction at 99.56%
 after 1M steps, equal to a T2 trained on equivalent pairs at that budget.
-The pairwise distance alone collapses only equivalences a batch pairs; the
+A pairwise distance alone collapses only equivalences a batch pairs; the
 anchor reaches families no row pairs. Two chunks that are not
 equivalent are held apart less than their behaviour says: `x+x` against
-`x+y` sits at 0.73.
+`x+y` sits at 0.73. Those figures are for a Φ read at one fixed set of
+states, which quantizes a comparison's threshold; Φ now reads states drawn
+fresh per row, with near copies of each row shown to it alone to set its
+short-range scale, and is still being brought to the same standard
+(EXPERIMENT_LOG, "The behaviour anchor").
 
 Beyond both lies T3, the first tier that must *compose* bindings rather than
 merely emit them.

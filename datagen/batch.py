@@ -21,6 +21,7 @@ segmentation isn't preserved across the wire — relabeling happens at
 generation time when the source list[Instruction] is still in hand.
 """
 
+import itertools
 import struct
 import zlib
 from dataclasses import dataclass
@@ -31,8 +32,8 @@ from tokenizer import PAD, encode_instruction
 from tokenizer.tokenizer import MAX_INSTR_TOKENS
 
 from .compare import (
-    AUX_CE_IGNORE, MAX_INPUT_SLOTS, MAX_OUTPUT_SLOTS, N_REGS, N_WITNESS,
-    n_positions, placements, precompute_chunk,
+    AUX_CE_IGNORE, MAX_INPUT_SLOTS, MAX_OUTPUT_SLOTS, N_FRESH, N_REGS, N_WITNESS,
+    n_positions, pair_distance, placements, precompute_chunk,
 )
 from .generate import (
     chain_group, collect_groups, degenerate_chunk, degenerate_operands,
@@ -312,7 +313,7 @@ class Batch:
     in_role_values:   np.ndarray   # (OB, n_anchors, n_positions) int32
     out_regs_valid:   np.ndarray   # (OB,) bool
     # The behavioral distance's fields (`datagen.compare.Precomputed.rf_*`):
-    # each row's register file after the chunk at the shared witness states,
+    # each row's register file after the chunk at the batch's witness states,
     # under every placement of its canonical inputs on the n_positions
     # register positions — the final value on each position, and of each
     # register written but not read — with the bits each column never changes
@@ -326,12 +327,30 @@ class Batch:
     rf_wo_one:   np.ndarray   # (B, max_n_instrs) int64
     rf_wo_free:  np.ndarray   # (B, max_n_instrs) float32
     n_wo:        np.ndarray   # (B,) int8
+    # The behaviour anchor's fields (`Precomputed.fr_*`): at each row's own
+    # anchor states, at the canonical placement, the value placed on each
+    # position, its XOR with the position's final value, the written-only
+    # registers, and each state's importance weight.
+    fr_in:       np.ndarray   # (B, n_positions, N_FRESH) int32
+    fr_change:   np.ndarray   # (B, n_positions, N_FRESH) int32
+    fr_wo:       np.ndarray   # (B, max_n_instrs, N_FRESH) int32
+    fr_weight:   np.ndarray   # (B, N_FRESH) float32
+    # Each row's near neighbours (`datagen.generate.neighbour_edits`), rows
+    # only the behaviour anchor sees: each neighbour's anchor record at its
+    # row's own states (fr_in and fr_weight are the row's), and its
+    # behavioral distance from the row at the batch's witness states, both at
+    # the canonical placement (`datagen.compare.pair_distance`).
+    nb_fr_change: np.ndarray  # (B, n_neighbours, n_positions, N_FRESH) int32
+    nb_fr_wo:     np.ndarray  # (B, n_neighbours, max_n_instrs, N_FRESH) int32
+    nb_n_wo:      np.ndarray  # (B, n_neighbours) int8
+    nb_target:    np.ndarray  # (B, n_neighbours) float32
+    nb_valid:     np.ndarray  # (B, n_neighbours) bool
 
 
 RVT_FORMAT = BinaryFormat(
     magic=b'RVT\x00',
     header_fields=['B', 'max_tokens', 'max_n_instrs', 'n_anchors', 'OB',
-                   'n_places', 'n_positions'],
+                   'n_places', 'n_positions', 'n_neighbours'],
     body_fields=[
         BodyField('tokens', np.dtype(np.int8), ('B', 'max_tokens')),
         BodyField('token_lens', np.dtype(np.int32), ('B',)),
@@ -362,6 +381,17 @@ RVT_FORMAT = BinaryFormat(
         BodyField('rf_wo_one', np.dtype(np.int64), ('B', 'max_n_instrs')),
         BodyField('rf_wo_free', np.dtype(np.float32), ('B', 'max_n_instrs')),
         BodyField('n_wo', np.dtype(np.int8), ('B',)),
+        BodyField('fr_in', np.dtype(np.int32), ('B', 'n_positions', N_FRESH)),
+        BodyField('fr_change', np.dtype(np.int32), ('B', 'n_positions', N_FRESH)),
+        BodyField('fr_wo', np.dtype(np.int32), ('B', 'max_n_instrs', N_FRESH)),
+        BodyField('fr_weight', np.dtype(np.float32), ('B', N_FRESH)),
+        BodyField('nb_fr_change', np.dtype(np.int32),
+                  ('B', 'n_neighbours', 'n_positions', N_FRESH)),
+        BodyField('nb_fr_wo', np.dtype(np.int32),
+                  ('B', 'n_neighbours', 'max_n_instrs', N_FRESH)),
+        BodyField('nb_n_wo', np.dtype(np.int8), ('B', 'n_neighbours')),
+        BodyField('nb_target', np.dtype(np.float32), ('B', 'n_neighbours')),
+        BodyField('nb_valid', np.dtype(np.bool_), ('B', 'n_neighbours')),
     ],
     # Sanity bounds on the dimension header — reject a torn/corrupt stream
     # whose dims are garbage before sizing a read off them.
@@ -373,6 +403,7 @@ RVT_FORMAT = BinaryFormat(
         'OB': (0, 1_000_000),
         'n_places': (1, 40320),
         'n_positions': (1, MAX_INPUT_SLOTS),
+        'n_neighbours': (0, 1024),
     },
 )
 
@@ -452,7 +483,7 @@ def pack_batch(chunks, *,
                target_B, target_max_tokens,
                target_max_n_instrs,
                out_values=None, in_role_values=None, out_regs_valid=None,
-               aux_payload=None):
+               aux_payload=None, neighbours=None, n_neighbours=0):
     """Build a Batch from chunks and their per-output value targets.
 
     chunks:    list[Chunk]
@@ -470,6 +501,10 @@ def pack_batch(chunks, *,
         Optional AuxPayload of T2 register-identity targets. When
         None, all aux fields are zero-mask / AUX_CE_IGNORE — T2 aux
         losses on those rows are skipped via the sentinel.
+
+    neighbours: optional list (one per chunk) of lists of (Precomputed,
+        target) — each row's neighbour records and their distance targets
+        (`collect_into_batches`); padded to n_neighbours per row.
     """
     if not chunks:
         raise ValueError('pack_batch requires at least one chunk')
@@ -567,12 +602,29 @@ def pack_batch(chunks, *,
               rf_wo_zero=np.zeros((B, max_n_instrs), dtype=np.int64),
               rf_wo_one=np.zeros((B, max_n_instrs), dtype=np.int64),
               rf_wo_free=np.zeros((B, max_n_instrs), dtype=np.float32),
-              n_wo=np.zeros(B, dtype=np.int8))
+              n_wo=np.zeros(B, dtype=np.int8),
+              fr_in=np.zeros((B, P, N_FRESH), dtype=np.int32),
+              fr_change=np.zeros((B, P, N_FRESH), dtype=np.int32),
+              fr_wo=np.zeros((B, max_n_instrs, N_FRESH), dtype=np.int32),
+              fr_weight=np.zeros((B, N_FRESH), dtype=np.float32))
     for i, pre in enumerate(aux.precomputed):
         if pre is None:
             continue
         for k in rf:
             rf[k][i] = getattr(pre, k)
+    k = n_neighbours
+    nb = dict(nb_fr_change=np.zeros((B, k, P, N_FRESH), dtype=np.int32),
+              nb_fr_wo=np.zeros((B, k, max_n_instrs, N_FRESH), dtype=np.int32),
+              nb_n_wo=np.zeros((B, k), dtype=np.int8),
+              nb_target=np.zeros((B, k), dtype=np.float32),
+              nb_valid=np.zeros((B, k), dtype=bool))
+    for i, row in enumerate(neighbours or []):
+        for j, (pre, target) in enumerate(row[:k]):
+            nb['nb_fr_change'][i, j] = pre.fr_change
+            nb['nb_fr_wo'][i, j] = pre.fr_wo
+            nb['nb_n_wo'][i, j] = pre.n_wo
+            nb['nb_target'][i, j] = target
+            nb['nb_valid'][i, j] = True
 
     return Batch(tokens=tokens, token_lens=token_lens, valid=valid,
                  instr_lens=instr_lens,
@@ -586,6 +638,7 @@ def pack_batch(chunks, *,
                  in_slot_regs=in_slot_arr,
                  out_slot_regs=out_slot_arr,
                  out_inputs=out_inputs_arr,
+                 **nb,
                  **rf)
 
 
@@ -625,7 +678,8 @@ def _make_invalid_chunk(tokens):
     return Chunk(tokens=list(tokens), valid=False, instructions=None)
 
 
-def build_targets(chunks, draw_anchors, max_n_instrs, aim=None):
+def build_targets(chunks, draw_anchors, max_n_instrs, aim=None, anchor_rng=None,
+                  witness=None):
     """Execute each valid row at its own anchor draw and build its targets.
 
     Memory-op chunks get no targets (their Precomputed is unavailable in V1
@@ -635,7 +689,10 @@ def build_targets(chunks, draw_anchors, max_n_instrs, aim=None):
     (k, n_anchors, 32) array, which `precompute_chunk` places on each row's
     own input registers. aim(instructions, states), when given, rewrites a
     row's draw to straddle that chunk's boundaries (`datagen.aim`) before it
-    is executed.
+    is executed. `anchor_rng` draws each row's behaviour-anchor states
+    (`precompute_chunk`); `witness` (N_WITNESS, 32) is the batch's shared
+    witness states for the distance (both default to the fixed witness
+    states).
 
     Returns (aux, out_values, in_role_values, out_regs_valid): aux is the
     parallel AuxPayload; the rest is `_values_from_precomputeds`, padded to
@@ -649,7 +706,8 @@ def build_targets(chunks, draw_anchors, max_n_instrs, aim=None):
             states = drawn[n_drawn]
             if aim is not None:
                 states = aim(ch.instructions, states)
-            aux_pre.append(precompute_chunk(ch.instructions, states, max_n_instrs))
+            aux_pre.append(precompute_chunk(
+                ch.instructions, states, max_n_instrs, anchor_rng, witness))
             n_drawn += 1
         else:
             aux_pre.append(None)
@@ -695,7 +753,27 @@ def generate_chunks(rule, rng, *, opcode_table=None, dest_regs=None,
         yield _make_valid_chunk(group)
 
 
+def _neighbour_records(chunk, pre, neighbours, max_n_instrs, witness):
+    """A row's neighbours as (Precomputed, distance target) pairs: each
+    executed at the row's own anchor states — common random numbers, so the
+    sampling noise the row and a neighbour share cancels in the difference
+    between their anchors — and at the canonical placement alone."""
+    P = pre.fr_in.shape[0]
+    own = np.zeros((N_FRESH, N_REGS), dtype=np.int32)
+    own[:, 1:P + 1] = pre.fr_in.T
+    out = []
+    for g in neighbours(chunk.instructions):
+        if _has_mem_ops(g):
+            continue
+        q = precompute_chunk(g, pre.anchors, max_n_instrs, witness=witness,
+                             own_states=(own, pre.fr_weight), canonical_only=True)
+        out.append((q, pair_distance(pre, q)))
+    return out
+
+
 def collect_into_batches(chunks_iter, *, batch_size, draw_anchors, aim=None,
+                         anchor_rng=None, draw_witness=None,
+                         neighbours=None, n_neighbours=0,
                          invalid_rate=0.0, invalid_provider=None,
                          max_invalid_window=None,
                          max_chunk_len):
@@ -713,7 +791,15 @@ def collect_into_batches(chunks_iter, *, batch_size, draw_anchors, aim=None,
 
     draw_anchors(k) supplies k chunks' anchor states — a fresh draw per chunk
     for training, one fixed set for a scoring corpus — and every row's states
-    ship with it. `aim` is passed to build_targets.
+    ship with it. `aim` and `anchor_rng` are passed to build_targets;
+    draw_witness(), when given, draws each batch's own witness states.
+
+    neighbours(instructions), when given with n_neighbours > 0, returns a
+    row's near neighbours (`datagen.generate.neighbour_edits`): each is
+    recorded at the row's own anchor states and at the canonical placement
+    alone, with its distance from the row at the batch's witness states
+    (`datagen.compare.pair_distance`), for rows only the behaviour anchor
+    sees.
 
     max_chunk_len: maximum number of instructions per chunk under the
                    chunking rule (the rule's length cap; 1 for 'single').
@@ -738,24 +824,30 @@ def collect_into_batches(chunks_iter, *, batch_size, draw_anchors, aim=None,
     if max_invalid_window is not None:
         target_max_tokens = max(target_max_tokens, max_invalid_window)
 
-    buf = []
-    for ch in chunks_iter:
-        buf.append(ch)
-        if len(buf) >= n_valid:
-            valid = buf[:n_valid]
-            buf = buf[n_valid:]
-            invalids = [_make_invalid_chunk(invalid_provider())
-                        for _ in range(n_invalid)]
-            mixed = valid + invalids
-            aux, out_values, in_role_values, out_regs_valid = build_targets(
-                mixed, draw_anchors=draw_anchors,
-                max_n_instrs=target_max_n_instrs, aim=aim)
-            yield pack_batch(
-                mixed,
-                target_B=target_B,
-                target_max_tokens=target_max_tokens,
-                target_max_n_instrs=target_max_n_instrs,
-                out_values=out_values,
-                in_role_values=in_role_values,
-                out_regs_valid=out_regs_valid,
-                aux_payload=aux)
+    chunks_iter = iter(chunks_iter)
+    while True:
+        valid = list(itertools.islice(chunks_iter, n_valid))
+        if len(valid) < n_valid:
+            return
+        invalids = [_make_invalid_chunk(invalid_provider())
+                    for _ in range(n_invalid)]
+        mixed = valid + invalids
+        witness = draw_witness() if draw_witness is not None else None
+        aux, out_values, in_role_values, out_regs_valid = build_targets(
+            mixed, draw_anchors=draw_anchors,
+            max_n_instrs=target_max_n_instrs, aim=aim, anchor_rng=anchor_rng,
+            witness=witness)
+        nbs = None
+        if neighbours is not None and n_neighbours > 0:
+            nbs = [_neighbour_records(ch, pre, neighbours, target_max_n_instrs, witness)
+                   if pre is not None else [] for ch, pre in zip(mixed, aux.precomputed)]
+        yield pack_batch(
+            mixed,
+            target_B=target_B,
+            target_max_tokens=target_max_tokens,
+            target_max_n_instrs=target_max_n_instrs,
+            out_values=out_values,
+            in_role_values=in_role_values,
+            out_regs_valid=out_regs_valid,
+            aux_payload=aux,
+            neighbours=nbs, n_neighbours=n_neighbours)

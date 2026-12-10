@@ -48,13 +48,14 @@ import numpy as np
 
 from . import (
     RVT_FORMAT, generate_chunks, collect_into_batches,
-    draw_anchor_states, heldout_anchor_states,
+    draw_anchor_states, heldout_anchor_states, exchangeable_states, N_WITNESS,
     DEFAULT_DISTRIBUTION, build_opcode_table, validate_distribution,
     load_distribution,
     single, until_branch, until_transformation, length_cap, either,
     DEFAULT_TYPE_WEIGHTS, build_type_table, generate_invalid,
 )
 from .aim import aim_anchor_states
+from .generate import neighbour_edits
 
 
 def binary_stdout():
@@ -147,6 +148,13 @@ def _build_batches_iter(cfg, seed):
     else:
         draw_anchors = lambda k: draw_anchor_states(
             rng, k * cfg.n_states).reshape(k, cfg.n_states, -1)
+    # The behaviour anchor's states and each batch's witness states come from
+    # streams of their own, so the chunk and anchor streams are the same with
+    # or without them. A scoring corpus keeps the fixed witness states.
+    anchor_rng = np.random.default_rng([seed, 1])
+    witness_rng = np.random.default_rng([seed, 2])
+    draw_witness = (None if cfg.heldout_anchors
+                    else lambda: exchangeable_states(witness_rng, N_WITNESS))
 
     if cfg.config:
         dist = load_distribution(cfg.config)
@@ -181,6 +189,14 @@ def _build_batches_iter(cfg, seed):
     # Optional corpus restriction: exclude write-to-x0 (rd drawn from 1..31).
     dest_regs = list(range(1, 32)) if dist.get('exclude_x0_dest') else None
 
+    # Neighbours draw from a stream of their own, so the chunk, anchor and
+    # witness streams are unchanged by their count.
+    n_neighbours = dist.get('neighbours', {}).get('count', 0)
+    neighbours = None
+    if n_neighbours > 0:
+        neighbour_rng = np.random.default_rng([seed, 3])
+        neighbours = lambda instrs: neighbour_edits(instrs, neighbour_rng, n_neighbours)
+
     chunks_iter = generate_chunks(
         rule, rng, opcode_table=opcode_table, dest_regs=dest_regs,
         chain_rate=chain_rate,
@@ -191,6 +207,8 @@ def _build_batches_iter(cfg, seed):
         batch_size=cfg.batch_size,
         draw_anchors=draw_anchors,
         aim=aim,
+        anchor_rng=anchor_rng, draw_witness=draw_witness,
+        neighbours=neighbours, n_neighbours=n_neighbours,
         invalid_rate=inv_rate, invalid_provider=invalid_provider,
         max_invalid_window=cfg.max_invalid_window,
         max_chunk_len=rule.max_len,

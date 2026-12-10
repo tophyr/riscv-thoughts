@@ -154,7 +154,7 @@ _CATEGORY_OPS = {
 }
 
 _CONFIG_EXTRA_KEYS = {'invalidity', 'exclude_x0_dest', 'chain', 'aim',
-                      'degenerate'}
+                      'degenerate', 'neighbours'}
 _AIM_KEYS = {'fraction'}
 _CHAIN_KEYS = {'rate'}
 _INVALIDITY_KEYS = {'rate', 'types'}
@@ -172,6 +172,9 @@ def validate_distribution(dist):
               one instruction tied to an earlier one (`degenerate_chunk`).
     Optional: 'aim' sub-dict {'fraction': float}: the fraction of each
               row's anchor states aimed at its boundaries (`datagen.aim`).
+    Optional: 'neighbours' sub-dict {'count': int}: how many near
+              neighbours of each row only the behaviour anchor sees
+              (`neighbour_edits`).
     """
     keys = set(dist.keys())
     unknown = keys - set(_CATEGORY_OPS.keys()) - _CONFIG_EXTRA_KEYS
@@ -197,6 +200,12 @@ def validate_distribution(dist):
             raise ValueError("'degenerate' must be {'rate': float}")
         if not 0 <= dg.get('rate', 0.0) <= 1:
             raise ValueError(f"degenerate.rate must be in [0,1], got {dg['rate']}")
+    if 'neighbours' in dist:
+        nb = dist['neighbours']
+        if not isinstance(nb, dict) or set(nb) - {'count'}:
+            raise ValueError("'neighbours' must be {'count': int}")
+        if not (isinstance(nb.get('count', 0), int) and nb.get('count', 0) >= 0):
+            raise ValueError(f"neighbours.count must be a count, got {nb['count']}")
     if 'aim' in dist:
         am = dist['aim']
         if not isinstance(am, dict):
@@ -960,6 +969,77 @@ def degenerate_chunk(group, rng):
         else:
             a[2] = int(np.clip((m, -m, m + 1, m - 1)[int(rng.integers(4))], -2048, 2047))
     out[k] = Instruction(op, *a)
+    return out
+
+
+# A neighbour's immediate moves by a magnitude from one octave of 1..2047,
+# the octaves taken in turn; a quarter of them land on the octave's power of
+# two, which flips one bit of the constant and which Φ's bitwise per-state
+# features otherwise read as near (EXPERIMENT_LOG, "The behaviour anchor").
+_NEIGHBOUR_OCTAVES = 11
+_NEIGHBOUR_POW2 = 0.25
+_NEIGHBOUR_SHIFTS = (1, 2, 3, 4, 8, 16)
+_NEIGHBOUR_REG = 0.25      # share of neighbours that change a source register
+# A comparison's threshold is never moved: near thresholds disagree on so few
+# inputs that the 64 witness states almost always read their distance as 0, so
+# such a neighbour pulls thresholds together (it cut the T1's threshold
+# grading from 0.50 to 0.27 rank correlation).
+_NEIGHBOUR_NO_IMM = frozenset({'SLTI', 'SLTIU'})
+
+
+def neighbour_edits(group, rng, k):
+    """k near neighbours of `group`, each one operand of one instruction
+    changed, for rows only the behaviour anchor sees beside `group`'s row,
+    so the distance term calibrates Φ at short range. A quarter change a
+    source register (to one the chunk uses, or a fresh one where the
+    replaced register occurs elsewhere in the chunk — elsewhere the edit is a
+    rename); the rest move an immediate other than a comparison's threshold,
+    by a signed magnitude stratified over the octaves of 1..2047 (a shift
+    amount over 1, 2, 3, 4, 8, 16, kept in 0..31), a quarter of them an
+    exact power of two. With no such immediate every neighbour is a register
+    edit. The edits name no equivalence. Returns [] for a group with no ALU
+    instruction."""
+    alu = [i for i, ins in enumerate(group) if ins.opcode in R_TYPE or ins.opcode in I_TYPE]
+    if not alu:
+        return []
+    imm_pos = [i for i in alu if group[i].opcode in I_TYPE
+               and group[i].opcode not in _NEIGHBOUR_NO_IMM]
+    n_imm = 0 if not imm_pos else k - int(round(k * _NEIGHBOUR_REG))
+    octaves = rng.permutation(np.arange(n_imm) % _NEIGHBOUR_OCTAVES)
+    out = []
+    for e in range(k):
+        g = list(group)
+        if e < n_imm:
+            i = imm_pos[int(rng.integers(len(imm_pos)))]
+            op, a = g[i].opcode, list(g[i].args)
+            sign = 1 if rng.random() < 0.5 else -1
+            if op in _SHIFT_I_OPS:
+                step, lo, hi = int(_NEIGHBOUR_SHIFTS[int(rng.integers(len(_NEIGHBOUR_SHIFTS)))]), 0, 31
+            else:
+                o = int(octaves[e])
+                step = (1 << o) if rng.random() < _NEIGHBOUR_POW2 else \
+                    int(np.exp(rng.uniform(o * np.log(2), (o + 1) * np.log(2))))
+                step, lo, hi = int(min(max(step, 1), 2047)), -2048, 2047
+            new = a[2] + sign * step
+            if not lo <= new <= hi:
+                new = a[2] - sign * step
+            if not lo <= new <= hi:
+                new = int(np.clip(new, lo, hi))
+            if new == a[2]:
+                new = a[2] + (1 if a[2] < hi else -1)
+            a[2] = new
+        else:
+            i = alu[int(rng.integers(len(alu)))]
+            op, a = g[i].opcode, list(g[i].args)
+            p = ((1, 2) if op in R_TYPE else (1,))[int(rng.integers(2 if op in R_TYPE else 1))]
+            regs = [r for ins in group for r in ins.args[:3 if ins.opcode in R_TYPE else 2]]
+            used = set(regs)
+            old = used - {a[p]}
+            fresh = ([r for r in _SRC_REGS if r not in used] if regs.count(a[p]) > 1 else [])
+            pool = sorted(old) if (old and (not fresh or rng.random() < 0.5)) else fresh
+            a[p] = int(pool[int(rng.integers(len(pool)))])
+        g[i] = Instruction(op, *a)
+        out.append(g)
     return out
 
 

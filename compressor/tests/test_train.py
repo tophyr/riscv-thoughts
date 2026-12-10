@@ -218,7 +218,7 @@ def test_prefetcher_keeps_stream_order_across_workers():
     the worker count doesn't divide."""
     from compressor.train import (TrainBatchPrefetcher, _pack_step_arrays,
                                   _split_to_per_instruction)
-    pack = dict(vp=True, valid=True, distance=True)
+    pack = dict(vp=True, valid=True, distance=True, anchor=True)
     batches = _small_batches(7)
     got = list(TrainBatchPrefetcher(iter(batches), pack, maxsize=6,
                                     n_workers=3))
@@ -238,7 +238,7 @@ def test_packed_step_stages_to_the_arrays_it_packed():
     for b in _small_batches(3):
         split = _split_to_per_instruction(b)
         packed, specs, _, shape = _pack_step_arrays(b, split, vp=True, valid=True,
-                                                    distance=True)
+                                                    distance=True, anchor=True)
         tok, pad, g0, g1, go, act = _dense_chunk_grid(split, *shape)
         L, F = torch.long, torch.float32
         want = [(tok, L), (pad, None), (g0, L), (g1, L), (go, L), (act, F),
@@ -247,12 +247,23 @@ def test_packed_step_stages_to_the_arrays_it_packed():
                 (b.out_regs_valid, None), (b.in_role_values, None), (b.in_roles, L),
                 (b.valid, F)]
         got = _H2DStager('cpu')(packed, specs)
-        assert len(got) == len(want) + 8     # + the register-file distance fields
-        assert torch.equal(got[-8], torch.from_numpy(b.rf_pos))
-        assert torch.equal(got[-7], torch.from_numpy(b.rf_pos_zero))
-        assert torch.equal(got[-5], torch.from_numpy(b.rf_wo))
-        assert torch.equal(got[-2], torch.from_numpy(b.rf_wo_free))
-        assert torch.equal(got[-1], torch.from_numpy(b.n_wo).long())
+        # + the register-file distance fields, the anchor's fields, then the
+        # neighbours' fields
+        assert len(got) == len(want) + 8 + 4 + 5
+        assert torch.equal(got[-17], torch.from_numpy(b.rf_pos))
+        assert torch.equal(got[-16], torch.from_numpy(b.rf_pos_zero))
+        assert torch.equal(got[-14], torch.from_numpy(b.rf_wo))
+        assert torch.equal(got[-11], torch.from_numpy(b.rf_wo_free))
+        assert torch.equal(got[-10], torch.from_numpy(b.n_wo).long())
+        assert torch.equal(got[-9], torch.from_numpy(b.fr_in))
+        assert torch.equal(got[-8], torch.from_numpy(b.fr_change))
+        assert torch.equal(got[-7], torch.from_numpy(b.fr_wo))
+        assert torch.equal(got[-6], torch.from_numpy(b.fr_weight))
+        assert torch.equal(got[-5], torch.from_numpy(b.nb_fr_change))
+        assert torch.equal(got[-4], torch.from_numpy(b.nb_fr_wo))
+        assert torch.equal(got[-3], torch.from_numpy(b.nb_n_wo).long())
+        assert torch.equal(got[-2], torch.from_numpy(b.nb_target))
+        assert torch.equal(got[-1], torch.from_numpy(b.nb_valid).float())
         for g, (a, dt) in zip(got, want):
             w = torch.from_numpy(a) if dt is None else torch.from_numpy(a).to(dt)
             assert g.dtype == w.dtype and torch.equal(g, w)
@@ -726,6 +737,55 @@ def test_distance_loss_targets_cosine_distance_and_weights_small_targets_up():
     assert abs(float(distance_loss(e2, t4, mask)) - want4) < 1e-4
 
 
+def test_neighbour_distance_loss_is_the_weighted_mean_over_valid_pairs():
+    """Each row against each of its valid neighbours: the chord between
+    unit anchors against √(2d), Sammon-weighted, averaged over valid pairs."""
+    from compressor.train import neighbour_distance_loss, DISTANCE_EPS
+    torch.manual_seed(0)
+    phi, nb = torch.randn(3, 8), torch.randn(3, 4, 8)
+    t = torch.rand(3, 4)
+    valid = (torch.rand(3, 4) > 0.3).float(); valid[0, 0] = 1
+    u, v = torch.nn.functional.normalize(phi, dim=-1), torch.nn.functional.normalize(nb, dim=-1)
+    num = den = 0.0
+    for i in range(3):
+        for j in range(4):
+            if valid[i, j]:
+                c = math.sqrt(2 * float(t[i, j])); w = 1 / (c + DISTANCE_EPS)
+                num += w * (float((u[i] - v[i, j]).norm()) - c) ** 2; den += w
+    assert abs(float(neighbour_distance_loss(phi, nb, t, valid)) - num / den) < 1e-4
+
+
+def test_the_neighbour_pair_target_matches_the_trainer_target_at_the_canonical_placement():
+    """`datagen.compare.pair_distance` (computed in the generator) equals the
+    trainer's `register_distance_targets` restricted to the canonical
+    placement, on generated rows and their neighbours."""
+    import types
+    from datagen.__main__ import _build_batches_iter
+    from compressor.train import register_distance_targets
+    # A scoring corpus keeps the fixed witness states, which precompute_chunk
+    # defaults to.
+    cfg = types.SimpleNamespace(rule='cap=2', heldout_anchors=True, n_states=8,
+                                config='configs/instr_alu_writers_chain010_degen025_aim050.json',
+                                batch_size=24, max_invalid_window=32)
+    from datagen.compare import pair_distance, precompute_chunk
+    from datagen import draw_anchor_states
+    b = next(_build_batches_iter(cfg, 2))
+    f = lambda n: torch.as_tensor(np.asarray(getattr(b, n)))
+    pos = f('rf_pos')[:, :1]; pz = f('rf_pos_zero')[:, :1]; po = f('rf_pos_one')[:, :1]; wo = f('rf_wo')[:, :1]
+    D = register_distance_targets(pos, pz, po, wo, f('rf_wo_zero'), f('rf_wo_one'),
+                                  f('rf_wo_free'), f('n_wo').long(), fused=False)
+    from tokenizer import decode_instruction
+    rows = []
+    for r in range(8):
+        toks, at, ins = b.tokens[r].tolist(), 0, []
+        for _ in range(int((b.instr_lens[r] > 0).sum())):
+            i, at = decode_instruction(toks, at); ins.append(i)
+        rows.append(precompute_chunk(ins, draw_anchor_states(np.random.default_rng(r), 8), 2))
+    for i in range(8):
+        for j in range(8):
+            assert abs(pair_distance(rows[i], rows[j]) - float(D[i, j])) < 1e-4, (i, j)
+
+
 def test_vp_assignment_is_exact_by_enumeration_and_greedy_past_four():
     """Up to four outputs the least-cost assignment of every permutation; past
     four a greedy one, which recovers a planted assignment whose costs leave
@@ -743,11 +803,13 @@ def test_vp_assignment_is_exact_by_enumeration_and_greedy_past_four():
 
 def test_the_behaviour_anchor_is_a_function_of_the_behaviour():
     """Φ, untrained, gives equivalent chunks one point and inequivalent ones
-    different points: its inputs are the register file at shared states,
-    pooled over every placement of the inputs, so a rename, a commutative
-    swap and a respelling present it the same set."""
+    different points when both are recorded at the same states: its input is
+    each state's inputs and outputs, pooled over states and over every
+    placement of the inputs, so a rename, a commutative swap and a respelling
+    present it the same set."""
     from compressor.model import BehaviourAnchor
-    from datagen.compare import N_WITNESS
+    from datagen.batch import build_targets, pack_batch, _make_valid_chunk
+    from datagen import draw_anchor_states
     I = Instruction
     same = [([I('ADD', 3, 1, 2)], [I('ADD', 9, 2, 1)]),
             ([I('SUB', 3, 1, 2)], [I('SUB', 3, 2, 1)]),
@@ -758,11 +820,33 @@ def test_the_behaviour_anchor_is_a_function_of_the_behaviour():
               ([I('ADDI', 5, 6, 1)], [I('ADDI', 5, 6, 2)]),
               ([I('ADDI', 5, 5, 1)], [I('ADDI', 6, 5, 1)])]
     torch.manual_seed(0)
-    phi = BehaviourAnchor(64, N_WITNESS)
+    phi = BehaviourAnchor(64)
+    rng = np.random.default_rng(0)
     for pairs, equal in ((same, True), (differ, False)):
-        f = _rf_batch([c for p in pairs for c in p], 2)
+        rows = [_make_valid_chunk(c) for p in pairs for c in p]
+        aux, ov, oiv, orv = build_targets(
+            rows, lambda k: np.stack([draw_anchor_states(rng, 2) for _ in range(k)]), 2)
+        b = pack_batch(rows, target_B=len(rows), target_max_tokens=18,
+                       target_max_n_instrs=2, out_values=ov, in_role_values=oiv,
+                       out_regs_valid=orv, aux_payload=aux)
+        t = lambda k: torch.from_numpy(getattr(b, k))
         with torch.no_grad():
-            a = phi(f[0], f[3], f[7])
+            a = phi(t('fr_in'), t('fr_change'), t('fr_wo'), t('fr_weight'), t('n_wo').long())
         for k in range(len(pairs)):
             d = float((a[2 * k] - a[2 * k + 1]).norm() / a[2 * k].norm())
             assert (d < 1e-5) == equal, (pairs[k], d)
+
+
+def test_relational_features_hold_an_operations_relation_constant():
+    """A shift peaks at its own offset, an XOR with a constant sets exactly
+    the constant's bits, and an added constant gives one difference, in every
+    state alike, whatever the input."""
+    from compressor.model import _OFFSETS, relational_features
+    x = torch.tensor([[123456789], [-5], [77], [2 ** 30 + 3]])
+    M = 0xFFFFFFFF
+    shifted = relational_features(x, (x << 3) & M)[:, 0, 0]
+    assert torch.all(shifted[:, 64 + _OFFSETS.index(3)] == 1.0)
+    xored = relational_features(x, (x ^ 12) & M)[:, 0, 0, :32]
+    assert torch.all(xored == xored[0]) and set((xored[0] > 0).nonzero().flatten().tolist()) == {2, 3}
+    added = relational_features(x, (x + 100) & M)[:, 0, 0, 32:64]
+    assert torch.all(added == added[0])

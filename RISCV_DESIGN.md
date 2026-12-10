@@ -522,24 +522,27 @@ only route an output's function has to the evaluator is the essence; a scorer
 checks this by handing each chunk's evaluator another chunk's essence
 (METRICS.md, "vp").
 
-### Collapse: a behavioral distance on the essence
+### Collapse: a behavioural space, and the essence placed on it
 
 Two chunks that compute one function must land on one point, and two that
 compute different functions must land as far apart as they behave
 differently. The space is meant to be graded, not only partitioned: `ADDI x,k`
 and `ADDI x,k+1` should sit nearer each other than `ADDI x,k` and
-`ADDI x,k+512`. So the collapse objective is a distance regression: every two
-rows of a batch have their essence distance (the chord between unit-normalized
-essences) matched by MSE to √(2d), where d is their **behavioral distance**
-(`distance_loss`, `compressor/train.py`). That makes d the target cosine
-distance: equivalent rows coincide, rows that behave entirely differently are
-orthogonal, and no pair is asked to be anti-aligned, which would make one
-essence the arithmetic opposite of another. Asking unrelated rows to be
+`ADDI x,k+512`. The space is defined by Φ, a learned function of each
+chunk's behaviour (the behaviour anchor, below), and the essence is pulled
+onto Φ's point. Φ's points are spaced by a distance regression: every two
+rows of a batch have the chord between their unit-normalized points matched
+by MSE to √(2d), where d is their **behavioral distance** (`distance_loss`,
+`compressor/train.py`; with the anchor off, the regression acts on the
+essence directly). That makes d the target cosine distance: equivalent rows
+coincide, rows that behave entirely differently are orthogonal, and no pair
+is asked to be anti-aligned, which would make one point the arithmetic
+opposite of another. Asking unrelated rows to be
 antipodal instead cannot be met — no set of points on a sphere has a mean
 pairwise chord above √2 — and a loss measured on the cosine itself would lose
 its gradient at collapse; the chord keeps it linear there.
 
-No essence geometry meets every target exactly, so the loss decides where the
+No geometry meets every target exactly, so the loss decides where the
 leftover distortion falls. Meaning (distance 0) and smoothness (small
 differences stay small) are both local properties, so the distortion belongs
 on the far pairs: each pair's error is weighted by 1 / (c + ε), c its target
@@ -659,20 +662,51 @@ on the emulator (`datagen/tests/test_generate.py`).
 **The behaviour anchor: an absolute target with no pairing.** A pairwise term
 pulls together only the equivalent pairs a batch holds, so collapse reaches
 the families the pairs are drawn from and no further (EXPERIMENT_LOG, "The
-register frame", findings 53 and 56). Each essence is therefore also pulled
-to Φ(its behaviour), by the squared chord between the two unit vectors
-(`anchor_loss`). Φ is a learned network (`BehaviourAnchor`,
-`compressor/model.py`) reading exactly what the distance target reads: the
-register file after the chunk at the witness states, under every placement
-of the canonical inputs. Per placement it encodes each input position's
-final column, with that position's embedding, and the set of written-only
-columns; the placements are averaged as a set. Two chunks with one register
-function present the same set, so Φ gives them one point by construction,
-whatever their spelling and whether or not a batch pairs them
-(`test_the_behaviour_anchor_is_a_function_of_the_behaviour`). The placement
-is learned, not chosen: Φ and the encoder agree on a code, and value
-prediction keeps that code lossless. The distance term stays beside it to
-grade the space between points.
+register frame", findings 53 and 56). Each essence is therefore pulled to
+Φ(its behaviour), by the squared chord between the two unit vectors
+(`anchor_loss`). Φ (`BehaviourAnchor`, `compressor/model.py`) is a learned
+function of the importance-weighted mean, over 256 anchor states drawn fresh
+for each row, of a learned encoding of how each state's outputs relate to
+its inputs: each output's bits and, per (output, input), their XOR, their
+difference and their bit-offset agreement (`relational_features`). The
+states come from a proposal that puts half of them near the row's
+comparison thresholds, each weighted by p/q under a closed-form input
+distribution p (`datagen/anchor_states.py`), and the mean is normalized by
+the weights' sum. p is exchangeable across input positions, so Φ reads the
+canonical placement alone, and its expectation depends only on the function:
+equivalent chunks share one target in expectation whether or not a batch
+pairs them, with a bias of order one over the number of states on rows whose
+states were aimed.
+
+Φ's noise falls as one over the square root of its states (at T2, a draw
+sits 0.12 from Φ's own mean at 64 states and 0.06 at 256), and the essence,
+a deterministic function, can only land on Φ's mean, so the state count is
+the resolution of the anchor's target. A record at one fixed set of states
+would have no noise but would define identity by that sample: two functions
+that agree on it share a target, and a comparison's threshold becomes a
+staircase (EXPERIMENT_LOG, "The behaviour anchor", finding 70).
+
+The distance regression acts on Φ, in two means added together. The pairs of
+a batch's rows are nearly all far apart and set Φ's long-range scale. Its
+short range is set by **neighbours**: each row brings 16 near copies only Φ
+sees, one operand of one instruction changed — an immediate moved by a
+magnitude stratified over the octaves of 1..2047, some exact powers of two,
+or a source register changed — recorded at the row's own states, so their
+shared sampling noise cancels in the chord between them, and averaged apart
+from the row pairs (`neighbour_edits`, `datagen/generate.py`;
+`neighbour_distance_loss`). Their targets are computed in the generator at
+the canonical placement (`datagen.compare.pair_distance`). A batch of
+independent rows almost never holds two near functions, so without them
+nothing sets how far apart Φ places near functions, and it places them too
+close (findings 75 and 76). A comparison's threshold is never moved: near
+thresholds read distance 0 at the 64 witness states in most batches, and as
+neighbours they pull thresholds together.
+
+The same evaluator that reads the essence also decodes Φ's point
+(`value_pred_phi`), so the anchor's target is a point value prediction
+accepts; a Φ held only to the distances places functions where the essence
+cannot both land and stay decodable (findings 78 and 79). The essence
+itself is shaped by the anchor and by value prediction alone.
 
 The anchor constrains only spellings training shows. A uniform draw rarely
 makes the operands equivalent spellings live at — a zero or ±1 immediate, a
@@ -788,11 +822,11 @@ general-purpose (GP) registers are the permutable slots":
 
 T1 and T2 train one **behavioral loss set** (`train_compressor`,
 `compressor/train.py`) — T1 is the single-instruction special case — with the
-behavioral distance term on the essence at both tiers. Every target is read
+behavioral distance term on Φ and the behaviour anchor at both tiers. Every target is read
 off execution and dataflow; there is no cross-entropy head on the syntax and
 no loss toward a hand-written equivalence label. The weights: value
-prediction and the distance term 1.0, the validity and binding losses 0.1
-each.
+prediction (on the essence and on Φ), the distance term and the anchor 1.0,
+the validity and binding losses 0.1 each.
 
 **Magnitude / validity loss.** Soft `(‖v‖ − is_valid)²` on the essence:
 ‖v‖→1 for a valid thought (one complete instruction at T1; a well-formed
@@ -856,11 +890,12 @@ not in the readout's control flow.
 Collapse and vp are both load-bearing — a vp gain that separates equivalent
 chunks is a regression, not a win.
 
-**Behavioral distance.** An MSE between every two rows' essence distance and
-√(2d), d their behavioral distance at shared witness states, equivalent pairs
-and the rest averaged separately (see "Collapse: a behavioral distance on the
-essence"). It is the only pairwise term, and it is what makes equivalent spellings collapse: value
-prediction alone is satisfied by any essence the evaluator can read.
+**Behavioral distance and the anchor.** An MSE between two points' chord and
+√(2d), d their behavioral distance at shared witness states, on Φ's points:
+every two rows of a batch, and each row against its neighbours, averaged
+apart. The anchor pulls each essence onto its Φ, and is what makes equivalent
+spellings collapse: value prediction alone is satisfied by any essence the
+evaluator can read (see "Collapse").
 
 **The anchor states are drawn afresh for every chunk, with structure, placed
 on the chunk's own input registers, and they decide no labels.** With
@@ -929,10 +964,10 @@ collapses by construction (see "GVN"), and the scorecards read it at zero.
 Every equivalence the op-cell has to compute does not emerge: the targets give
 both spellings one value, and value prediction is satisfied by any essence the
 evaluator can read, so nothing in them pushes the two together
-(EXPERIMENT_LOG, "The register frame", findings 38 and 39). The behavioral
-distance term does. It is rename-invariant and acts only on the essence,
-which is rename-invariant by construction; the binding lives in the
-per-register state and the term never reads it. A rename-invariant target on
+(EXPERIMENT_LOG, "The register frame", findings 38 and 39). The behaviour
+anchor does. It is rename-invariant and acts only on the essence, which is
+rename-invariant by construction; the binding lives in the per-register
+state and the anchor never reads it. A rename-invariant target on
 a vector that also carried the binding would weld apart the binding
 distinctions an equivariant representation keeps recoverable, which is why an
 encoder whose output is one flat vector cannot use one (EXPERIMENT_LOG,

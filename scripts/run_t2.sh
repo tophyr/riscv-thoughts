@@ -22,28 +22,35 @@ source .venv/bin/activate
 D=/home/tophy/Projects/riscv-thoughts/logs
 # The frozen lower tier. A T2 checkpoint is only interchangeable with others
 # trained on the SAME T1, so a cell that changes this must be named for it.
-T1=${T1:-runs/t1_anchor_degen_500k/encoder.pt}
+T1=${T1:-runs/t1_anchor_nb16_s256_b128/encoder.pt}
 # VP = vp-head hidden layers (residual blocks with LayerNorm). The head must
 # EVALUATE the chunk's function at the anchor points, so its capacity is a
-# confound in every vp number (METRICS.md). STEPS=1000000 is the cell a
-# configuration is judged at (EXPERIMENT_LOG, finding 39).
-LEN=${LEN:-2} DOUT=${DOUT:-512} STEPS=${STEPS:-1000000} OC=${OC:-4} VP=${VP:-12}
+# confound in every vp number (METRICS.md). Cells are compared at equal rows
+# seen (steps × BATCH): STEPS=3000000 at BATCH=128 is the 1M-step schedule at
+# 384 rows that earlier cells were judged at (EXPERIMENT_LOG, finding 39).
+LEN=${LEN:-2} DOUT=${DOUT:-512} STEPS=${STEPS:-3000000} OC=${OC:-4} VP=${VP:-12}
 NPOOL=${NPOOL:-16}
-# Weight of the behavioral distance term on the essence (0 = off): every two
-# rows' essence distance held to how differently they behave.
+# Real rows per batch, and the learning rate and warmup scaled with it from
+# 3e-4 and 10k steps at 384 rows. Each row brings its Φ-only neighbours (the
+# config's `neighbours` block), whose memory sets the batch size: 128 fits a
+# 24 GiB card (EXPERIMENT_LOG, "The behaviour anchor", finding 80).
+BATCH=${BATCH:-128} LR=${LR:-1.73e-4} WARMUP=${WARMUP:-30000}
+# Weight of the behavioral distance term (0 = off). With the anchor on it
+# grades Φ; with it off, the essence.
 DIST=${DIST:-1.0}
-# Weight of the behaviour anchor on the essence (0 = off): an absolute target
-# computed from the chunk's register file at the witness states.
+# Weight of the behaviour anchor (0 = off): the essence pulled to Φ, a learned
+# function of the chunk's behaviour at its own anchor states.
 ANCHOR=${ANCHOR:-1.0}
 # Local generator workers; with REMOTE_GEN set, generation runs on odin's pool
 # instead (LOCAL_GEN local workers beside it, PORT its link).
 GEN=${GEN:-26}
 REMOTE_GEN=${REMOTE_GEN:-} LOCAL_GEN=${LOCAL_GEN:-0} PORT=${PORT:-6464}
 # The corpus is ONE file: opcode mix, exclude_x0_dest, and the invalidity /
-# chain / degenerate / aim blocks all live in it, and no flag can override any of
-# them. A sweep over corpus composition is therefore a config per arm, and the
-# run directory is named after the config so two arms cannot collide.
-CONFIG=${CONFIG:-configs/instr_alu_writers_chain010_degen025_aim050.json}
+# chain / degenerate / aim / neighbours blocks all live in it, and no flag can
+# override any of them. A sweep over corpus composition is therefore a config
+# per arm, and the run directory is named after the config so two arms cannot
+# collide.
+CONFIG=${CONFIG:-configs/instr_alu_writers_chain010_degen025_aim050_nb16.json}
 # The instruction-stream seed. Re-running a cell without changing it redraws
 # the SAME corpus and measures initialization variance only, so a replicate
 # needs GEN_SEED (METRICS.md, null interventions).
@@ -57,11 +64,11 @@ CORPUS_SLUG=$(basename "$CONFIG" .json); CORPUS_SLUG=${CORPUS_SLUG#instr_}
 # multinode_gen.sh (LOCAL_GEN local workers beside it).
 generate() {
   if [ -n "$REMOTE_GEN" ]; then
-    RULE="cap=$LEN" CONFIG="$CONFIG" GEN_SEED="$GEN_SEED" PORT="$PORT" \
+    RULE="cap=$LEN" CONFIG="$CONFIG" GEN_SEED="$GEN_SEED" PORT="$PORT" BATCH_SIZE="$BATCH" \
       REMOTE_GEN="$REMOTE_GEN" LOCAL_GEN="$LOCAL_GEN" \
       ./multinode_gen.sh "$STEPS" 2> "$D/gen_${OUT}.log"
   else
-    python -m datagen --rule "cap=$LEN" --batch-size 384 --n-states 8 \
+    python -m datagen --rule "cap=$LEN" --batch-size "$BATCH" --n-states 8 \
       --config "$CONFIG" --seed "$GEN_SEED" --gen-count "$GEN" \
       --count "$STEPS" 2> "$D/gen_${OUT}.log"
   fi
@@ -70,7 +77,7 @@ generate() {
 cell() {
   local DIST_SLUG=; [ "$DIST" != 0 ] && DIST_SLUG=_dist${DIST}
   local ANCHOR_SLUG=; [ "$ANCHOR" != 0 ] && ANCHOR_SLUG=_anchor${ANCHOR}
-  local OUT=t2_len${LEN}_d${DOUT}_s${STEPS}_dep${OC}_vp${VP}_pool${NPOOL}${DIST_SLUG}${ANCHOR_SLUG}${TAG:+_$TAG}_${CORPUS_SLUG}
+  local OUT=t2_len${LEN}_d${DOUT}_b${BATCH}_s${STEPS}_dep${OC}_vp${VP}_pool${NPOOL}${DIST_SLUG}${ANCHOR_SLUG}${TAG:+_$TAG}_${CORPUS_SLUG}
   # A re-run with the same knobs after a code change would overwrite the
   # recorded cell; name it with TAG instead.
   [ -f "runs/$OUT/t2.pt" ] && { echo "runs/$OUT already holds a t2.pt; pass TAG=<name>"; return 1; }
@@ -81,7 +88,7 @@ cell() {
   local GENERATOR="datagen --gen-count $GEN"
   [ -n "$REMOTE_GEN" ] && GENERATOR="multinode_gen.sh REMOTE_GEN=$REMOTE_GEN LOCAL_GEN=$LOCAL_GEN"
   python scripts/record_corpus.py "runs/$OUT" --config "$CONFIG" \
-    --rule "cap=$LEN" --batch-size 384 --n-states 8 \
+    --rule "cap=$LEN" --batch-size "$BATCH" --n-states 8 \
     --gen-seed "$GEN_SEED" --count "$STEPS" \
     --generator "$GENERATOR" || return 1
   # The exact code the run trains with, so it can be scored or resumed after
@@ -91,7 +98,8 @@ cell() {
   generate | python scripts/train_t2_encoder.py --t1-model "$T1" \
       --d-out "$DOUT" --d-event 16 --op-cell-depth "$OC" --vp-head-depth "$VP" \
       --n-pool-heads "$NPOOL" --route binding --distance-weight "$DIST" \
-      --anchor-weight "$ANCHOR" --n-steps "$STEPS" --out-dir "$OUT" \
+      --anchor-weight "$ANCHOR" --n-steps "$STEPS" --lr "$LR" --warmup-steps "$WARMUP" \
+      --out-dir "$OUT" \
       > "$D/t2_${OUT}.log" 2>&1
   local RC=$?
   if [ ! -f "runs/$OUT/t2.pt" ]; then

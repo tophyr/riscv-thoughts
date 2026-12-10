@@ -404,17 +404,27 @@ _BOUND = []
 # a chunk that writes it without reading it.
 FRESH_COL = N_REGS - 1
 
+# The states the behaviour anchor's record is taken at, drawn fresh for every
+# row. Φ's sampling noise falls as one over the square root of this count (at
+# T2: 0.12 per draw at 64 states, 0.06 at 256).
+N_FRESH = 256
+
 # Placements are enumerated over at most this many positions (two-instruction
 # chunks); beyond it only the canonical placement is shipped.
 MAX_PLACED_POSITIONS = 4
 
 
-def _exchangeable_draw(seed, n):
-    rng = np.random.default_rng(seed)
+def exchangeable_states(rng, n):
+    """(n, 32) int32 structured states with registers 1..31 shuffled
+    independently per state, so no register position is special."""
     s = draw_anchor_states(rng, n)
     for i in range(n):
         s[i, 1:] = s[i, 1 + rng.permutation(N_REGS - 1)]
     return s
+
+
+def _exchangeable_draw(seed, n):
+    return exchangeable_states(np.random.default_rng(seed), n)
 
 
 def witness_states():
@@ -724,7 +734,14 @@ class Precomputed:
     # there — and rf_wo[s, j] the j-th register written but not an input.
     # Bits constant across the bound family, at the canonical placement, bound
     # each column; rf_wo_free is the squared distance of each written-only
-    # register from the value it held before the chunk.
+    # register from the value it held before the chunk. At the row's own
+    # anchor states (`datagen.anchor_states`: the behaviour anchor's input),
+    # at the canonical placement only — the anchor's input distribution is
+    # exchangeable across positions, so every placement has the same
+    # distribution — fr_in is the value placed on each position, fr_change
+    # the XOR of its final value with it (0 where the chunk leaves it
+    # unchanged), fr_wo the written-only registers, and fr_weight each
+    # state's importance weight.
     rf_pos: np.ndarray           # (S, P, N_WITNESS) int32
     rf_pos_zero: np.ndarray      # (S, P) int64
     rf_pos_one: np.ndarray       # (S, P) int64
@@ -733,6 +750,10 @@ class Precomputed:
     rf_wo_one: np.ndarray        # (max_len,) int64
     rf_wo_free: np.ndarray       # (max_len,) float32
     n_wo: int
+    fr_in: np.ndarray            # (P, N_FRESH) int32
+    fr_change: np.ndarray        # (P, N_FRESH) int32
+    fr_wo: np.ndarray            # (max_len, N_FRESH) int32
+    fr_weight: np.ndarray        # (N_FRESH,) float32
     # At each anchor: each output's value after the chunk (aligned with
     # out_slot_regs), and the values of the chunk's inputs in canonical role
     # order (`in_roles`) — all value prediction reads of the register files
@@ -748,11 +769,21 @@ class Precomputed:
     out_slot_regs: np.ndarray    # (MAX_OUTPUT_SLOTS,) int8 — reg or AUX_CE_IGNORE
 
 
-def precompute_chunk(chunk, anchor_states, max_len=None):
+def precompute_chunk(chunk, anchor_states, max_len=None, anchor_rng=None,
+                     witness=None, own_states=None, canonical_only=False):
     """Structural labels from the fixed witness states, and execution at
     `anchor_states` for the value-prediction target. `max_len` is the
     corpus's chunk-length cap, which fixes the distance fields' positions
-    (default: this chunk's length).
+    (default: this chunk's length). `anchor_rng` draws the behaviour anchor's
+    states, aimed at the chunk's thresholds with importance weights
+    (`datagen.anchor_states`); without it the anchor's record is taken at the
+    witness states, every weight 1. `witness` (N_WITNESS, 32) is the states
+    the distance's record is taken at, shared by every row of a batch
+    (default: the fixed witness states). `own_states`, (x (N_FRESH, 32),
+    weights (N_FRESH,)), gives the anchor's states instead of drawing them —
+    a neighbour takes its row's. `canonical_only` records the distance
+    fields at the canonical placement alone (a neighbour's pair target needs
+    no other).
 
     `anchor_states` is a structured draw whose copies, near-immediate and
     boundary values sit at positions 1, 2, …; it is placed onto the chunk's
@@ -829,7 +860,20 @@ def precompute_chunk(chunk, anchor_states, max_len=None):
                                                  position.get(x, 0), rank(x)))
         for j, src in enumerate(ordered[:MAX_INPUT_SLOTS]):
             out_inputs[i, j] = src
-    rf = _register_file_fields(execute, roles, outs, max_len or len(chunk))
+    w = witness_states() if witness is None else witness
+    L = max_len or len(chunk)
+    if own_states is not None:
+        own, weight = own_states
+    elif anchor_rng is None:
+        own, weight = np.tile(w, (N_FRESH // len(w), 1)), np.ones(N_FRESH)
+    else:
+        from .anchor_states import aimed_states    # it reads this module's value classes
+        x, weight = aimed_states(anchor_rng, N_FRESH, n_positions(L),
+                                 _input_thresholds(chunk, roles))
+        own = np.zeros((N_FRESH, N_REGS), dtype=np.int32)
+        own[:, 1:n_positions(L) + 1] = x
+    rf = _register_file_fields(execute, roles, outs, L, own, w, canonical_only)
+    rf['fr_weight'] = weight.astype(np.float32)
     return Precomputed(
         inputs=inputs,
         behavioral_inputs=behavioral_inputs,
@@ -849,12 +893,73 @@ def precompute_chunk(chunk, anchor_states, max_len=None):
     )
 
 
-def _register_file_fields(execute, roles, outs, max_len):
-    """The behavioral distance's fields of one chunk (Precomputed.rf_*):
-    `execute(states)` runs it, `roles` are its canonical inputs, `outs` the
-    registers it writes."""
+def pair_distance(a, b):
+    """The behavioral distance target between two rows' Precomputed records
+    at their canonical placements, both taken at the same witness states: the
+    trainer's `register_distance_targets` (compressor/train.py) for one pair
+    with the placement search left out — tanh of the root-sum-square of the
+    per-position distances and the written-only registers matched by the
+    cheapest permutation, a register one row writes and the other leaves
+    compared with its old value. A neighbour shares its row's registers, so
+    their canonical orders almost always correspond."""
+    P = a.rf_pos.shape[1]
+    c = sum(column_distance(a.rf_pos[0, p], (a.rf_pos_zero[0, p], a.rf_pos_one[0, p]),
+                            b.rf_pos[0, p], (b.rf_pos_zero[0, p], b.rf_pos_one[0, p])) ** 2
+            for p in range(P))
+    K = a.rf_wo.shape[1]
+    M = np.zeros((K, K))
+    for i in range(K):
+        for j in range(K):
+            ra, rb = i < a.n_wo, j < b.n_wo
+            if ra and rb:
+                M[i, j] = column_distance(a.rf_wo[0, i], (a.rf_wo_zero[i], a.rf_wo_one[i]),
+                                          b.rf_wo[0, j], (b.rf_wo_zero[j], b.rf_wo_one[j])) ** 2
+            else:
+                M[i, j] = a.rf_wo_free[i] * ra + b.rf_wo_free[j] * rb
+    w = min(sum(M[i, t[i]] for i in range(K)) for t in itertools.permutations(range(K)))
+    return float(np.tanh(np.sqrt(max(c + w, 0.0))))
+
+
+def _placed_record(execute, roles, wonly, states, cols, P, max_len):
+    """The register file after the chunk at `states` under every placement
+    (`cols[s]`: each canonical input's state column): the final value on each
+    position — the new value of an input the chunk wrote, the placed value
+    otherwise — and of each register written but not read."""
+    S, n, W = cols.shape[0], len(roles), states.shape[0]
+    placed = np.zeros((S, W, N_REGS), dtype=states.dtype)
+    placed[:, :, roles] = states[:, cols].transpose(1, 0, 2)
+    fin = execute(placed.reshape(-1, N_REGS)).reshape(S, W, N_REGS)
+    pos = np.broadcast_to(states[:, 1:P + 1].T, (S, P, W)).copy()
+    if n:
+        pos[np.arange(S)[:, None], cols - 1] = fin[:, :, roles].transpose(0, 2, 1)
+    wo = np.zeros((S, max_len, W), dtype=np.int32)
+    if wonly:
+        wo[:, :len(wonly)] = fin[:, :, wonly].transpose(0, 2, 1)
+    return pos, wo
+
+
+def _input_thresholds(chunk, roles):
+    """(canonical position, value) of every comparison of an input register
+    against an immediate: where that input's value flips the output."""
+    out, written = [], set()
+    for ins in chunk:
+        if ins.opcode in ('SLTI', 'SLTIU'):
+            rs = ins.args[1]
+            if rs not in written and rs in roles:
+                out.append((roles.index(rs), int(ins.args[2])))
+        if ins.opcode not in B_TYPE and ins.opcode not in STORE_TYPE:
+            written.add(ins.args[0])
+    return out
+
+
+def _register_file_fields(execute, roles, outs, max_len, own, w, canonical_only=False):
+    """The behavioral distance's fields of one chunk (Precomputed.rf_*) and
+    the behaviour anchor's (fr_*): `execute(states)` runs it, `roles` are its
+    canonical inputs, `outs` the registers it writes, `own` the row's own
+    fresh states, `w` the batch's witness states; `canonical_only` keeps the
+    canonical placement alone."""
     P = n_positions(max_len)
-    perms = placements(P)
+    perms = placements(P)[:1] if canonical_only else placements(P)
     assert len(roles) <= P, (roles, P)
     wonly = [r for r in outs if r not in roles]
     assert len(wonly) <= max_len, (wonly, max_len)
@@ -867,18 +972,9 @@ def _register_file_fields(execute, roles, outs, max_len):
         st[:, roles] = states[:, cols[s]]
         return st
 
-    w = witness_states()
-    placed = np.zeros((S, N_WITNESS, N_REGS), dtype=w.dtype)
-    placed[:, :, roles] = w[:, cols].transpose(1, 0, 2)
-    fin = execute(placed.reshape(-1, N_REGS)).reshape(S, N_WITNESS, N_REGS)
-    # Every position holds its placed value unless an input sits on it.
-    rf_pos = np.broadcast_to(w[:, 1:P + 1].T, (S, P, N_WITNESS)).copy()
-    if n:
-        sidx = np.arange(S)[:, None]
-        rf_pos[sidx, cols - 1] = fin[:, :, roles].transpose(0, 2, 1)
-    rf_wo = np.zeros((S, max_len, N_WITNESS), dtype=np.int32)
-    if wonly:
-        rf_wo[:, :len(wonly)] = fin[:, :, wonly].transpose(0, 2, 1)
+    rf_pos, rf_wo = _placed_record(execute, roles, wonly, w, cols, P, max_len)
+    fr_pos, fr_wo = _placed_record(execute, roles, wonly, own, cols[:1], P, max_len)
+    fr_in = np.ascontiguousarray(own[:, 1:P + 1].T).astype(np.int32)
 
     b = bound_states()
     fb = execute(place(b, 0))
@@ -901,4 +997,6 @@ def _register_file_fields(execute, roles, outs, max_len):
         rf_wo_free[j] = column_distance(rf_wo[0, j], (z, o), w[:, FRESH_COL], fresh) ** 2
     return dict(rf_pos=rf_pos, rf_pos_zero=rf_pos_zero, rf_pos_one=rf_pos_one,
                 rf_wo=rf_wo, rf_wo_zero=rf_wo_zero, rf_wo_one=rf_wo_one,
-                rf_wo_free=rf_wo_free, n_wo=len(wonly))
+                rf_wo_free=rf_wo_free, n_wo=len(wonly),
+                fr_in=fr_in, fr_change=fr_pos[0].astype(np.int32) ^ fr_in,
+                fr_wo=fr_wo[0])

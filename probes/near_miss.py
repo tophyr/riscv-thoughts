@@ -4,11 +4,15 @@ instructions that compute DIFFERENT functions, differing by a little or by a
 lot, against what the behavioral distance asks for.
 
 Rows, 2,000 pairs each, registers drawn at random and shared within a pair:
-  ADDI k vs k+1, ADDI k vs k+512, ADD vs SUB, SLLI 3 vs SLLI 4.
+  ADDI k vs k+d for d in 1, 3, 17, 100, 511, 512, 700; ADD vs SUB; SLLI 3 vs
+  SLLI 4. A power-of-two gap (512) changes one or two bits of the constant
+  and a generic one (511, 700) changes many, while their behavioral targets
+  are nearly equal: a space that reads the constant's bits rather than its
+  value puts 512 far inside 511, so read the generic gaps for grading.
 Each row reports the mean chord distance between unit-normalized essences and
 its target: the chord √(2d) `distance_loss` trains toward, d the behavioral distance
 (`register_distance_targets`, `compressor/train.py`), computed on the same pairs.
-A graded space keeps k+1 well inside k+512.
+A graded space keeps k+1 well inside k+700.
 
 Usage: near_miss.py <t1_run_dir> [<t1_run_dir> ...]
 """
@@ -76,7 +80,7 @@ def pairs():
     r = lambda: [int(x) for x in rng.integers(1, 32, 3)]
     k = rng.integers(-2000, 1400, N)
     out = {}
-    for d in (1, 512):
+    for d in (1, 3, 17, 100, 511, 512, 700):
         a, b = [], []
         for kk in k:
             rd, rs, _ = r()

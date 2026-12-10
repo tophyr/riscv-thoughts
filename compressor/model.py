@@ -36,7 +36,6 @@ import torch.nn.functional as F
 from emulator import R_TYPE, I_TYPE, B_TYPE, LOAD_TYPE, STORE_TYPE
 from tokenizer import REG_TOKEN_LO, REG_TOKEN_HI
 from datagen import N_REGS, MAX_INPUT_SLOTS, MAX_OUTPUT_SLOTS
-from datagen.compare import N_WITNESS
 from datagen.signature import WL_ROUNDS
 
 
@@ -477,44 +476,93 @@ class VPHead(nn.Module):
         return self.out(self.hidden(self.inp(x)))
 
 
+_M32 = (1 << 32) - 1
+# Bit offsets the correlation between an output and an input is taken at.
+_OFFSETS = tuple(range(-24, 25))    # at least 8 overlapping bits
+
+
+def _popcount(v):
+    """Set bits of each int64 holding a 32-bit value."""
+    v = v - ((v >> 1) & 0x55555555)
+    v = (v & 0x33333333) + ((v >> 2) & 0x33333333)
+    v = (v + (v >> 4)) & 0x0F0F0F0F
+    return ((v * 0x01010101) & _M32) >> 24
+
+
+def relational_features(x, o, offsets=None):
+    """How each output relates to each input, per state: x (..., P) and
+    o (..., O) int64 32-bit values -> (..., O, P, 127): the bits of o XOR x
+    and of o - x (each ±1), and the agreement between o's bits and x's bits
+    shifted by each offset in _OFFSETS (from -1 to 1). A relation an operation
+    imposes — a constant offset or mask, a shift — is the same in every state,
+    so it survives an average over states where the outputs alone do not.
+    `offsets`: _OFFSETS as a tensor on the inputs' device (pass a buffer
+    inside a captured step, where building one is a host copy)."""
+    x, o = x.unsqueeze(-2) & _M32, o.unsqueeze(-1) & _M32            # (...,1,P), (...,O,1)
+    sh = torch.arange(32, device=x.device)
+    bits = lambda v: 2.0 * ((v.unsqueeze(-1) >> sh) & 1).float() - 1.0
+    k = torch.tensor(_OFFSETS, device=x.device) if offsets is None else offsets
+    xs = torch.where(k >= 0, (x.unsqueeze(-1) << k.clamp(min=0)) & _M32,
+                     x.unsqueeze(-1) >> (-k).clamp(min=0))           # (...,1,P,63)
+    keep = torch.where(k >= 0, _M32 ^ ((1 << k.clamp(min=0)) - 1), (1 << (32 + k.clamp(max=0))) - 1)
+    agree = 1.0 - 2.0 * _popcount((o.unsqueeze(-1) ^ xs) & keep).float() / (32 - k.abs()).float()
+    return torch.cat([bits(o ^ x), bits((o - x) & _M32), agree], -1)
+
+
 class BehaviourAnchor(nn.Module):
     """Φ: a chunk's behaviour -> a point in essence space, the target the
-    essence is pulled to (`anchor_loss`). The behaviour is the register file
-    after the chunk at the shared witness states under every placement of its
-    canonical inputs (`datagen.batch.Batch.rf_*`): per placement, each input
-    position's final column and the set of written-only columns. Placements
-    are pooled as a set, so relabelling the inputs leaves Φ unchanged, and
-    equivalent chunks share one target whether or not a batch pairs them."""
+    essence is pulled to (`anchor_loss`). Φ is a learned function of the
+    importance-weighted mean, over each row's own anchor states
+    (`datagen.anchor_states`), of a learned encoding of how one state's
+    outputs relate to its inputs (`datagen.batch.Batch.fr_*`, at the
+    canonical placement): each output's own bits, and its relation to each
+    input (`relational_features`). The mean is normalized by the weights'
+    sum, so it estimates the expectation under the anchor's input
+    distribution — exchangeable across positions, so a function of the
+    behaviour alone — with a bias of order one over the number of states,
+    which only rows whose states were aimed carry: equivalent chunks share
+    one target in expectation when their states are drawn alike, and nearly
+    one otherwise, whether or not a batch pairs them."""
 
-    def __init__(self, d_out, n_witness, max_positions=16, hidden=512):
+    def __init__(self, d_out, max_positions=16, max_written=8, hidden=256):
         super().__init__()
-        self.col = nn.Linear(n_witness * _VP_VALUE_BITS, hidden)
-        self.pos_emb = nn.Parameter(torch.randn(max_positions, hidden) * 0.02)
-        self.wo_emb = nn.Parameter(torch.randn(hidden) * 0.02)
-        self.place = nn.Sequential(nn.ReLU(), nn.Linear(hidden, 2 * hidden), nn.ReLU(),
-                                   nn.Linear(2 * hidden, 2 * hidden))
-        self.out = nn.Sequential(nn.ReLU(), nn.Linear(2 * hidden, 2 * hidden), nn.ReLU(),
+        nb, pair = _VP_VALUE_BITS, 2 * _VP_VALUE_BITS + len(_OFFSETS)
+        self.max_positions = max_positions
+        self.own = nn.Linear(nb, hidden, bias=False)
+        self.rel = nn.Linear(pair, hidden, bias=False)
+        self.out_emb = nn.Parameter(torch.randn(max_positions + max_written, hidden) * 0.02)
+        self.in_emb = nn.Parameter(torch.randn(max_positions, hidden) * 0.02)
+        self.bias = nn.Parameter(torch.zeros(hidden))
+        self.state = nn.Sequential(nn.ReLU(), nn.Linear(hidden, hidden), nn.ReLU())
+        self.out = nn.Sequential(nn.Linear(hidden, 2 * hidden), nn.ReLU(),
+                                 nn.Linear(2 * hidden, 2 * hidden), nn.ReLU(),
                                  nn.Linear(2 * hidden, d_out))
-        self.register_buffer('shifts', torch.arange(_VP_VALUE_BITS), persistent=False)
+        self.register_buffer('shifts', torch.arange(nb), persistent=False)
+        self.register_buffer('offsets', torch.tensor(_OFFSETS), persistent=False)
+        self.register_buffer('slots', torch.arange(max_positions + max_written), persistent=False)
 
-    def _cols(self, v):
-        """(..., W) int32 columns -> (..., hidden) from their ±1 bits."""
-        b = ((v.unsqueeze(-1) >> self.shifts) & 1).to(self.col.weight.dtype)
-        return self.col((2.0 * b - 1.0).flatten(-2))
-
-    def forward(self, pos, wo, n_wo):
-        """pos (B,S,P,W), wo (B,S,K,W) int32, n_wo (B,) -> (B, d_out)."""
-        P, K = pos.shape[2], wo.shape[2]
-        hp = self._cols(pos) + self.pos_emb[:P]                       # (B,S,P,h)
-        real = (torch.arange(K, device=wo.device) < n_wo.unsqueeze(1)).to(hp.dtype)
-        hw = ((self._cols(wo) + self.wo_emb) * real[:, None, :, None]).sum(2)
-        # Positions are summed after each column carries its position's
-        # embedding: a position's input is that position's witness column.
-        per = self.place(hp.sum(2) + hw)                              # (B,S,2h)
-        return self.out(per.mean(1))
+    def forward(self, fr_in, fr_change, fr_wo, fr_weight, n_wo):
+        """fr_in, fr_change (B,P,W), fr_wo (B,K,W) int32, fr_weight (B,W),
+        n_wo (B,) -> (B, d_out)."""
+        P, K = fr_in.shape[1], fr_wo.shape[1]
+        x = fr_in.transpose(1, 2).long()                                     # (B,W,P)
+        o = torch.cat([(fr_in ^ fr_change).transpose(1, 2), fr_wo.transpose(1, 2)], -1).long()
+        real = torch.cat([torch.ones_like(n_wo).unsqueeze(1).expand(-1, P),
+                          (self.slots[:K] < n_wo.unsqueeze(1)).long()],
+                         1).to(self.bias.dtype)                              # (B,O)
+        slot = torch.cat([self.slots[:P], self.slots[self.max_positions:self.max_positions + K]])
+        own = 2.0 * ((o.unsqueeze(-1) >> self.shifts) & 1).to(self.bias.dtype) - 1.0
+        h_out = self.own(own) + self.out_emb[slot]                           # (B,W,O,h)
+        h_rel = (self.rel(relational_features(x, o, self.offsets)) + self.out_emb[slot, None]
+                 + self.in_emb[:P])                                          # (B,W,O,P,h)
+        h = ((h_out + torch.relu(h_rel).sum(-2)) * real[:, None, :, None]).sum(-2)
+        w = fr_weight / fr_weight.sum(1, keepdim=True).clamp(min=1e-6)
+        return self.out(torch.einsum('bwh,bw->bh', self.state(h + self.bias), w))
 
 
 _IN_SCORE_HIDDEN = 256
+_ANCHOR_HIDDEN = 64   # Φ's width: its per-(state, output, input) encoding is the
+                      # memory bound when each row brings 16 neighbours at 256 states
 _VP_HIDDEN = 1024
 _VP_HEAD_DEPTH = 3     # vp_head hidden layers: T1's depth, the smallest that
                        # reaches exact vp at held-out anchors (finding 33). T2
@@ -577,7 +625,7 @@ class Compressor(nn.Module):
         vp_inputs = MAX_INPUT_SLOTS * (_VP_VALUE_BITS + 1 + _COLOUR_DIM)
         self.vp_head = VPHead(d_out + vp_inputs, MAX_OUTPUT_SLOTS * (_VP_VALUE_BITS + 1),
                               vp_head_depth)
-        self.anchor = BehaviourAnchor(d_out, N_WITNESS)
+        self.anchor = BehaviourAnchor(d_out, hidden=_ANCHOR_HIDDEN)
 
     def encode_state(self, content_seq, in0, in1, out, active):
         """content_seq (B, K, d_content), wiring (B, K) long, active (B, K)

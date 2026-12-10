@@ -22,6 +22,8 @@ emulator. Distances are chords between unit-normalized essences, 1,000 pairs
 per class; `unrelated` is two random two-instruction chunks.
 
 Usage: novel_equivalences.py <t2_run_dir> <t1_encoder.pt>
+
+`sample`, `KINDS` and `same` are imported by `phi_agreement.py`.
 """
 import os
 import sys
@@ -40,11 +42,8 @@ from tokenizer import encode_instruction, PAD
 
 MAX_INSTR_TOKENS = 9
 N = 1000
-T2_DIR, T1_PATH = sys.argv[1], sys.argv[2]
-dev = resolve_device('auto')
-t1 = load_frozen_encoder(T1_PATH, dev)
-t2, _ = load_t2(T2_DIR, t1, dev)
 rng = np.random.default_rng(0)
+t1 = t2 = dev = None
 
 
 def build(chunks):
@@ -133,14 +132,23 @@ def unrelated():
     return [I(str(rng.choice(R_OPS)), *(int(x) for x in rng.integers(1, 32, 3))) for _ in range(2)]
 
 
-print(f'{"class":14s} {"equivalent":>11s} {"near-miss":>10s}  (chord, mean over {N} pairs)')
-for kind in KINDS:
-    trip = [sample(kind) for _ in range(N)]
-    for x, y, z in trip[:50]:
-        assert same(x, y), (kind, x, y)
-        assert not same(y, z), (kind, y, z)
-    ex, ey, ez = (encode([p[k] for p in trip]) for k in range(3))
-    print(f'{kind:14s} {float((ex - ey).norm(dim=-1).mean()):11.4f} '
-          f'{float((ey - ez).norm(dim=-1).mean()):10.4f}')
-u = encode([unrelated() for _ in range(2 * N)])
-print(f'{"unrelated":14s} {float((u[:N] - u[N:]).norm(dim=-1).mean()):11.4f}')
+def main():
+    global t1, t2, dev
+    dev = resolve_device('auto')
+    t1 = load_frozen_encoder(sys.argv[2], dev)
+    t2, _ = load_t2(sys.argv[1], t1, dev)
+    print(f'{"class":14s} {"equivalent":>11s} {"near-miss":>10s}  (chord, mean over {N} pairs)')
+    for kind in KINDS:
+        trip = [sample(kind) for _ in range(N)]
+        for x, y, z in trip[:50]:
+            assert same(x, y), (kind, x, y)
+            assert not same(y, z), (kind, y, z)
+        ex, ey, ez = (encode([p[k] for p in trip]) for k in range(3))
+        print(f'{kind:14s} {float((ex - ey).norm(dim=-1).mean()):11.4f} '
+              f'{float((ey - ez).norm(dim=-1).mean()):10.4f}')
+    u = encode([unrelated() for _ in range(2 * N)])
+    print(f'{"unrelated":14s} {float((u[:N] - u[N:]).norm(dim=-1).mean()):11.4f}')
+
+
+if __name__ == '__main__':
+    main()

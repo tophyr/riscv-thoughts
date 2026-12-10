@@ -133,7 +133,7 @@ _TORCH_DTYPE = {np.dtype(d): t for d, t in (
 _PACK_ALIGN = 16
 
 
-def _pack_step_arrays(batch, split, *, vp, valid, distance):
+def _pack_step_arrays(batch, split, *, vp, valid, distance, anchor):
     """Everything one training step copies to the device, as one aligned uint8
     buffer: the dense instruction grid, the binding and vp targets, and the
     validity / immediate targets when those losses are on. Runs in the
@@ -167,6 +167,12 @@ def _pack_step_arrays(batch, split, *, vp, valid, distance):
                    (batch.rf_pos_one, i64), (batch.rf_wo, None),
                    (batch.rf_wo_zero, i64), (batch.rf_wo_one, i64),
                    (batch.rf_wo_free, f32), (batch.n_wo, i64)]
+    if anchor:
+        arrays += [(batch.fr_in, None), (batch.fr_change, None), (batch.fr_wo, None),
+                   (batch.fr_weight, None)]
+    if anchor:
+        arrays += [(batch.nb_fr_change, None), (batch.nb_fr_wo, None),
+                   (batch.nb_n_wo, i64), (batch.nb_target, None), (batch.nb_valid, f32)]
     arrays = [np.ascontiguousarray(a if dt is None else a.astype(dt))
               for a, dt in arrays]
     specs, n = [], 0
@@ -469,11 +475,26 @@ def distance_loss(essence, target, row_mask):
     return ((dist - chord) ** 2 * w).sum() / w.sum().clamp(min=1e-12)
 
 
+def neighbour_distance_loss(phi, phi_nb, target, valid):
+    """Each row's anchor against each of its neighbours' (`Batch.nb_*`):
+    their chord matched to √(2d) of their behavioral distance d, Sammon-
+    weighted as in `distance_loss`, averaged over the valid pairs. A row and
+    its neighbours are the batch's only near pairs, so this term is what
+    calibrates Φ at short range; it is averaged apart from the row-to-row
+    pairs, which are nearly all far."""
+    a = F.normalize(phi, dim=-1).unsqueeze(1)
+    b = F.normalize(phi_nb, dim=-1)
+    dist = torch.sqrt(((a - b) ** 2).sum(-1) + 1e-8)
+    chord = torch.sqrt(2.0 * target)
+    w = valid / (chord + DISTANCE_EPS)
+    return ((dist - chord) ** 2 * w).sum() / w.sum().clamp(min=1e-12)
+
+
 def anchor_loss(essence, anchor, row_mask):
     """Mean squared chord between each valid row's unit essence and its unit
     behaviour anchor Φ (`BehaviourAnchor`): an absolute target that is a
-    function of the behaviour alone, so equivalent rows are pulled to one
-    point without being paired in a batch."""
+    function of the behaviour, so equivalent rows are pulled to one point
+    without being paired in a batch."""
     e, a = F.normalize(essence, dim=-1), F.normalize(anchor, dim=-1)
     sq = ((e - a) ** 2).sum(-1)
     m = row_mask.float()
@@ -901,7 +922,7 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
             f'step {r["step"]:>5d}  loss {r["total"]:.4f} '
             f'(val {r["valid"]:.4f} li {r["live_in"]:.3f} lo {r["live_out"]:.3f} '
             f'pc {r["pc_writes"]:.3f} is {r["in_slot"]:.3f} os {r["out_slot"]:.3f} '
-            f'vp {r["value_pred"]:.4f} '
+            f'vp {r["value_pred"]:.4f} vpΦ {r["value_pred_phi"]:.4f} '
             f'ds {r["distance"]:.4f} an {r["anchor"]:.4f}) '
             f'B={r["n_chunks"]} I={r["n_instrs"]}  '
             f'lr {lr_now:.1e}  {ms:.0f}ms/step  '
@@ -925,7 +946,7 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
     # Prefetcher overlaps CPU-side prep with GPU work — shared by both tiers.
     batch_source = TrainBatchPrefetcher(
         batch_iter, pack=dict(vp=vp_active, valid=valid_active,
-                              distance=rf_active))
+                              distance=rf_active, anchor=anchor_active))
     first, batch_source = _peek(batch_source)
     if first is None:
         return model, log.losses
@@ -966,7 +987,8 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
     def _fwd_loss(tok, pad, w0, w1, wo, active,
                   li, lo, pc, in_slot, out_slot, out_values, vp_mask, in_values,
                   in_roles, valid_f,
-                  ike, oke, distance_target, rf_pos, rf_wo, n_wo):
+                  ike, oke, distance_target, fr_in, fr_change, fr_wo, fr_weight, n_wo,
+                  nb_change, nb_wo, nb_n_wo, nb_target, nb_valid):
         content_seq, c0, c1, co = _content(tok, pad, w0, w1, wo, active)
         T, essence = comp.encode_state(content_seq, c0, c1, co, active)
         valid_loss = (((essence.norm(dim=-1) - valid_f) ** 2).mean()
@@ -978,17 +1000,41 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
                   comp, T, essence, in_values, out_slot, in_roles, out_values,
                   vp_mask, vp_smooth_weight=vp_smooth_weight, n_out=oke)
               if vp_active else essence.new_zeros(()))
-        ds = (distance_loss(essence, distance_target, vp_mask)
-              if distance_active else essence.new_zeros(()))
-        an = (anchor_loss(essence, comp.anchor(rf_pos, rf_wo, n_wo), vp_mask)
-              if anchor_active else essence.new_zeros(()))
+        # With the anchor on, Φ is the space: the distance term grades Φ, and
+        # the essence is held only by landing on Φ's point and by value
+        # prediction. Without it the distance term grades the essence.
+        if anchor_active:
+            # Rows and their neighbours in one pass; a neighbour is recorded
+            # at its row's states, so it takes its row's inputs and weights.
+            B, k = nb_valid.shape
+            P, W = fr_in.shape[1], fr_in.shape[2]
+            phi_all = comp.anchor(
+                torch.cat([fr_in, fr_in.unsqueeze(1).expand(-1, k, -1, -1).reshape(B * k, P, W)]),
+                torch.cat([fr_change, nb_change.reshape(B * k, P, W)]),
+                torch.cat([fr_wo, nb_wo.reshape(B * k, *nb_wo.shape[2:])]),
+                torch.cat([fr_weight, fr_weight.unsqueeze(1).expand(-1, k, -1).reshape(B * k, W)]),
+                torch.cat([n_wo, nb_n_wo.reshape(B * k)]))
+            phi, phi_nb = phi_all[:B], phi_all[B:].view(B, k, -1)
+            an = anchor_loss(essence, phi, vp_mask)
+            # The same evaluator decodes Φ's point: the anchor can only be met
+            # where value prediction is, so Φ is held to be decodable itself.
+            vp_phi = vp_loss(comp, T, phi, in_values, out_slot, in_roles, out_values,
+                             vp_mask, vp_smooth_weight=vp_smooth_weight, n_out=oke)
+            ds = ((distance_loss(phi, distance_target, vp_mask)
+                   + neighbour_distance_loss(phi, phi_nb, nb_target,
+                                             nb_valid * vp_mask.unsqueeze(1).float()))
+                  if distance_active else essence.new_zeros(()))
+        else:
+            an = vp_phi = essence.new_zeros(())
+            ds = (distance_loss(essence, distance_target, vp_mask)
+                  if distance_active else essence.new_zeros(()))
         total = (valid_weight * valid_loss
                  + live_in_weight * bl['live_in']
                  + live_out_weight * bl['live_out']
                  + pc_writes_weight * bl['pc_writes']
                  + in_slot_weight * bl['in_slot']
                  + out_slot_weight * bl['out_slot']
-                 + value_predict_weight * vp
+                 + value_predict_weight * (vp + vp_phi)
                  + distance_weight * ds
                  + anchor_weight * an
                  )
@@ -996,7 +1042,7 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
                    'live_in': bl['live_in'], 'live_out': bl['live_out'],
                    'pc_writes': bl['pc_writes'], 'in_slot': bl['in_slot'],
                    'out_slot': bl['out_slot'], 'value_pred': vp,
-                   'distance': ds, 'anchor': an}
+                   'value_pred_phi': vp_phi, 'distance': ds, 'anchor': an}
         return total, metrics, None
 
     stage = _H2DStager(device)
@@ -1013,6 +1059,8 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
             else (_dummy, _dummy, _dummy, _dummy))
         valid_f = next(staged) if valid_active else _dummy
         rf_t = [next(staged) for _ in range(8)] if rf_active else [_dummy] * 8
+        fr_t = [next(staged) for _ in range(4)] if anchor_active else [_dummy] * 4
+        nb_t = [next(staged) for _ in range(5)] if anchor_active else [_dummy] * 5
         if distance_active:
             # Outside the compiled step (the targets are data), into one
             # persistent buffer, since the step's graph replay reads its
@@ -1022,7 +1070,7 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
         else:
             distance_t = _dummy
         return (*fixed, out_values_t, vp_mask_t, in_values_t, in_roles_t, valid_f,
-                IN_K, OUT_K, distance_t, rf_t[0], rf_t[3], rf_t[7])
+                IN_K, OUT_K, distance_t, *fr_t, rf_t[7], *nb_t)
 
     def _extra(item, aux):
         return {'n_chunks': N_CHUNKS, 'n_instrs': item[2]}

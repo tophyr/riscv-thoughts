@@ -101,8 +101,9 @@ class TestGenBatches:
         places the chunk's inputs on 2K positions."""
         for rule, K in (('single', 1), ('cap=2', 2)):
             out = gen(n_batches=1, batch_size=4, n_states=4, rule=rule)
-            B, _, max_n_instrs, n_anchors, OB, n_places, n_positions = (
+            B, _, max_n_instrs, n_anchors, OB, n_places, n_positions, n_neighbours = (
                 _first_header(out))
+            assert n_neighbours == 0, (rule, n_neighbours)    # the default corpus has none
             assert B == 4 and OB == B, (rule, B, OB)
             assert n_anchors == 4, (rule, n_anchors)
             assert max_n_instrs == K, (rule, max_n_instrs)

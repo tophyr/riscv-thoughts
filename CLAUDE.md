@@ -151,10 +151,19 @@ not know you need.
    register number, or comparing outputs without the register's own old value
    gives a target that is nonzero for a rename, or zero between a copy and an
    identity write — no error, only a collapse objective pulling the wrong
-   pairs. The behaviour anchor (`BehaviourAnchor`) reads the same fields
-   and must pool over EVERY placement as a set: fed the canonical placement
-   alone, two equivalent chunks whose canonical orders differ get different
-   anchors, with no error. `max_dist` comes from the bits a column never changes across the
+   pairs. The behaviour anchor (`BehaviourAnchor`) reads other fields
+   (`fr_*`): each row at the canonical placement, at anchor states drawn
+   fresh for that row (`datagen/anchor_states.py`), averaged with the
+   states' importance weights p/q. One placement suffices only because p is
+   exchangeable across input positions, so every placement sees the same
+   distribution: a draw that makes one position special, or a mean that
+   drops the weights on aimed states, gives two equivalent chunks whose
+   canonical orders differ different anchors, with no error
+   (`datagen/tests/test_anchor_states.py`). A row's neighbours (`nb_*`,
+   rows only Φ sees) are recorded at that row's own states and weights, so
+   they ship no inputs of their own: the trainer hands a neighbour its row's
+   `fr_in` and `fr_weight`, and a neighbour paired with another row's
+   states gets the wrong record with no error. `max_dist` comes from the bits a column never changes across the
    fixed bound family (`bound_states`, `datagen.knownbits.observed_bits`), never from a static
    analysis of the spelling, which bounds equivalent spellings differently.
    (`datagen/tests/test_compare.py::test_register_file_fields_match_the_cpu_emulator`,

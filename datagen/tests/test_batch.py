@@ -484,3 +484,77 @@ def _decode_all(toks):
         ins, pos = decode_instruction(toks, pos)
         out.append(ins)
     return out
+
+
+def test_generated_rows_carry_their_own_fresh_states():
+    """The generator records each row's behaviour-anchor fields at fresh
+    states of its own, never the shared witness states, and draws them from a
+    stream separate from the chunks'."""
+    import types
+    from datagen.__main__ import _build_batches_iter
+    from datagen.compare import witness_states
+    cfg = types.SimpleNamespace(rule='cap=2', heldout_anchors=False, n_states=8,
+                                config='configs/instr_alu_writers_chain010_degen025_aim050.json',
+                                batch_size=16, max_invalid_window=32)
+    b = next(_build_batches_iter(cfg, 3))
+    rows = [r for r in range(16) if b.out_regs_valid[r]]
+    assert len({b.fr_in[r].tobytes() for r in rows}) == len(rows)
+    w = witness_states()[:, 1:b.fr_in.shape[1] + 1].T
+    assert not any(np.array_equal(b.fr_in[r], w) for r in rows)
+
+
+def test_each_training_batch_draws_its_own_shared_witness_states():
+    """Every row of a training batch is recorded at one set of witness
+    states, and the set changes from batch to batch, so the distance target's
+    steps move; a scoring corpus keeps the fixed set. A row that writes only
+    a register it does not read leaves every position at its placed value,
+    so all such rows of a batch show the same columns."""
+    import types
+    from datagen.__main__ import _build_batches_iter
+    from datagen.compare import witness_states
+    cfg = types.SimpleNamespace(rule='single', heldout_anchors=False, n_states=8,
+                                config='configs/instr_alu_writers_degen025_aim050.json',
+                                batch_size=64, max_invalid_window=32)
+
+    def placed(b):
+        rows = [r for r in range(b.rf_pos.shape[0]) if b.out_regs_valid[r] and b.n_wo[r] == 1]
+        assert len(rows) > 1
+        cols = {b.rf_pos[r, 0].tobytes() for r in rows}
+        assert len(cols) == 1          # one witness set across the batch
+        return cols.pop()
+
+    it = _build_batches_iter(cfg, 4)
+    first, second = placed(next(it)), placed(next(it))
+    fixed = np.ascontiguousarray(witness_states()[:, 1:3].T).astype(np.int32).tobytes()
+    assert first != second and fixed not in (first, second)
+    held = _build_batches_iter(types.SimpleNamespace(**{**vars(cfg), 'heldout_anchors': True}), 4)
+    assert placed(next(held)) == fixed
+
+
+def test_each_row_ships_its_neighbours_at_its_own_states():
+    """With a neighbour count, every row ships that many neighbours, each
+    recorded at the row's own anchor states (executing a neighbour on the
+    row's fr_in reproduces its fr_change) with its distance target from the
+    row; the corpus's own rows are those of the same config without
+    neighbours."""
+    import types
+    from datagen.__main__ import _build_batches_iter
+    from datagen.compare import precompute_chunk, N_FRESH
+    from datagen.generate import neighbour_edits
+    cfg = types.SimpleNamespace(rule='cap=2', heldout_anchors=False, n_states=8,
+                                config='configs/instr_alu_writers_chain010_degen025_aim050_nb16.json',
+                                batch_size=8, max_invalid_window=32)
+    plain = types.SimpleNamespace(**{**vars(cfg),
+                                     'config': 'configs/instr_alu_writers_chain010_degen025_aim050.json'})
+    b, p = next(_build_batches_iter(cfg, 3)), next(_build_batches_iter(plain, 3))
+    assert b.nb_valid.shape == (8, 16) and b.nb_valid.all()
+    assert np.array_equal(b.tokens, p.tokens)
+    assert ((b.nb_target >= 0) & (b.nb_target < 1)).all()
+    # Rebuild row 0's neighbours from the same stream and check one record.
+    row = _decode_all(b.tokens[0, :b.token_lens[0]].tolist())
+    nbs = neighbour_edits(row, np.random.default_rng([3, 3]), 16)
+    own = np.zeros((N_FRESH, 32), dtype=np.int32)
+    own[:, 1:b.fr_in.shape[1] + 1] = b.fr_in[0].T
+    q = precompute_chunk(nbs[0], draw_anchor_states(np.random.default_rng(0), 8), 2,
+                         own_states=(own, b.fr_weight[0]), canonical_only=True)
+    assert np.array_equal(q.fr_change, b.nb_fr_change[0, 0])

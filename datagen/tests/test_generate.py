@@ -303,3 +303,45 @@ def test_a_degenerate_chunk_ties_one_later_instruction_to_an_earlier_one():
             assert m in (j, -j, j + 1, j - 1, 0, 31, 2047, -2048)
         kinds.add(frozenset(changed))
     assert frozenset({'op', 0, 2}) in kinds and frozenset({0}) in kinds
+
+
+def test_neighbour_edits_change_one_operand_and_cover_the_octaves():
+    """Each neighbour differs from its chunk in exactly one operand of one
+    instruction, never its opcode or destination, and never moves a
+    comparison's threshold; immediate moves cover every octave of 1..2047,
+    exact powers of two among them, and shift amounts stay in 0..31; a
+    quarter of the neighbours are register edits, to used and fresh
+    registers both."""
+    from datagen.generate import _SHIFT_I_OPS, neighbour_edits, random_instruction
+    from emulator import I_TYPE, R_TYPE
+    rng = np.random.default_rng(11)
+    table = build_opcode_table({'R_ALU': 0.55, 'I_ALU': 0.45})
+    steps, kinds, n_reg, n_all = set(), set(), 0, 0
+    for _ in range(600):
+        g = [random_instruction(rng, opcode_table=table, dest_regs=list(range(1, 32)))
+             for _ in range(int(rng.integers(1, 3)))]
+        hs = neighbour_edits(g, rng, 16)
+        assert len(hs) == 16
+        for h in hs:
+            diff = [(k, f) for k in range(len(g)) for f in range(3) if g[k].args[f] != h[k].args[f]]
+            assert len(diff) == 1 and all(a.opcode == b.opcode for a, b in zip(g, h))
+            k, f = diff[0]
+            assert f != 0
+            n_all += 1
+            if g[k].opcode in I_TYPE and f == 2:
+                assert g[k].opcode not in ('SLTI', 'SLTIU')
+                d = abs(h[k].args[2] - g[k].args[2])
+                if g[k].opcode in _SHIFT_I_OPS:
+                    assert 0 <= h[k].args[2] <= 31
+                else:
+                    assert 1 <= d <= 2047 and -2048 <= h[k].args[2] <= 2047
+                    steps.add(d)
+                kinds.add('imm')
+            else:
+                n_reg += 1
+                used = {r for i in g for r in i.args[:3 if i.opcode in R_TYPE else 2]}
+                kinds.add('used' if h[k].args[f] in used else 'fresh')
+    assert kinds == {'imm', 'used', 'fresh'}
+    assert {int(np.log2(d)) for d in steps} == set(range(11))
+    assert {1 << o for o in range(11)} <= steps
+    assert 0.25 <= n_reg / n_all <= 0.8       # a chunk with no movable immediate gets only register edits
