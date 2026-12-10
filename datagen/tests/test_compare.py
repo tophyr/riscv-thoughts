@@ -407,10 +407,8 @@ def test_register_file_fields_match_the_cpu_emulator():
             col = leaf_colours(chunk)
             roles = canonical_inputs(
                 sorted({x for r in outs for x in deps[r]}),
-                lambda regs: _eval_ssa_numpy(ssa, len(chunk), regs, live)[0][:, outs]
-                .astype(np.int64) & 0xFFFFFFFF,
-                lambda r: (col.get(r, ''), r),
-                lambda regs: _eval_ssa_numpy(ssa, len(chunk), regs, live)[0])
+                lambda regs: _eval_ssa_numpy(ssa, len(chunk), regs, live)[0], outs,
+                lambda r: (col.get(r, ''), r))
             wonly = [r for r in outs if r not in roles]
             assert pre.n_wo == len(wonly)
             for si in rng.choice(len(perms), min(3, len(perms)), replace=False):

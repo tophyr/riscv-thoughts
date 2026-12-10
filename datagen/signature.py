@@ -192,11 +192,31 @@ def signature(chunk, symmetric_ops=COMMUTATIVE):
                         for n in outputs.values()))
 
 
+_COLOURINGS = {}
+_COLOURINGS_MAX = 256
+
+
+def _encoder_colouring(chunk):
+    """(edges, outputs, colours) with every operand role ordered — the
+    encoder's colouring — for the chunk's wiring. The colouring reads only
+    opcodes and registers, never immediates, so it is kept per wiring: a
+    chunk's immediate-moved neighbours, and `leaf_colours` and
+    `output_inputs` called in turn on one chunk, share it."""
+    key = tuple((i.opcode, i.args[:i._num_reg_args()]) for i in chunk)
+    hit = _COLOURINGS.get(key)
+    if hit is None:
+        edges, outputs = dataflow(chunk)
+        col = colours(chunk, edges, live_nodes(edges, outputs), symmetric_ops=frozenset())
+        if len(_COLOURINGS) >= _COLOURINGS_MAX:
+            _COLOURINGS.pop(next(iter(_COLOURINGS)))
+        hit = _COLOURINGS[key] = (edges, outputs, col)
+    return hit
+
+
 def leaf_colours(chunk):
     """Each live leaf register's colour, every operand role ordered — the
     encoder's colouring. A rename never changes it."""
-    edges, outputs = dataflow(chunk)
-    col = colours(chunk, edges, live_nodes(edges, outputs), symmetric_ops=frozenset())
+    _, _, col = _encoder_colouring(chunk)
     return {n[1]: c for n, c in col.items() if n[0] == 'leaf'}
 
 
@@ -212,9 +232,7 @@ def output_inputs(chunk):
     the inputs of one output at two instructions. A tie between leaves feeding
     different operations becomes possible from three instructions, since the
     colouring sees no opcode, and there the register number decides again."""
-    edges, outputs = dataflow(chunk)
-    live = live_nodes(edges, outputs)
-    col = colours(chunk, edges, live, symmetric_ops=frozenset())
+    edges, outputs, col = _encoder_colouring(chunk)
     out = {}
     for reg, node in outputs.items():
         leaves, stack, seen = set(), [node], set()

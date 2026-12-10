@@ -29,7 +29,7 @@ from emulator import (
 )
 from .signature import leaf_colours, output_inputs
 from .roles import canonical_inputs
-from .knownbits import column_distance, observed_bits
+from .knownbits import KnownBits, column_distance, max_distance, observed_bits
 
 
 # ---------------------------------------------------------------------------
@@ -846,9 +846,7 @@ def precompute_chunk(chunk, anchor_states, max_len=None, anchor_rng=None,
     execute = lambda regs: _eval_ssa_numpy(ssa, len(chunk), regs, live)[0]
     colour = leaf_colours(chunk)
     rank = lambda r: (colour.get(r, ''), r)
-    run = lambda regs: execute(regs)[:, outs].astype(np.int64) & 0xFFFFFFFF
-    roles = (canonical_inputs(sorted({x for r in outs for x in deps[r]}), run, rank,
-                              execute)
+    roles = (canonical_inputs(sorted({x for r in outs for x in deps[r]}), execute, outs, rank)
              if outs else [])
     # Each output's inputs in canonical role order, the evaluator's positions;
     # an input the fingerprints show no effect of follows, by colour.
@@ -893,6 +891,18 @@ def precompute_chunk(chunk, anchor_states, max_len=None, anchor_rng=None,
     )
 
 
+def _column_distances(A, B, bounds):
+    """`column_distance` of each row pair (A[r], B[r]) at once: A, B (R, W)
+    value columns, bounds a list of R max distances (`max_distance`). The
+    same arithmetic, element by element and in each row's own mean."""
+    m = np.array(bounds, dtype=np.float64)
+    d = (A.astype(np.int64) - B.astype(np.int64)) & 0xFFFFFFFF
+    d = np.minimum(d, (1 << 32) - d).astype(np.float64)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        out = np.mean(np.log1p(np.log1p(d)) / np.log1p(np.log1p(m))[:, None], axis=1)
+    return np.where(m == 0, 0.0, out)
+
+
 def pair_distance(a, b):
     """The behavioral distance target between two rows' Precomputed records
     at their canonical placements, both taken at the same witness states: the
@@ -903,19 +913,27 @@ def pair_distance(a, b):
     compared with its old value. A neighbour shares its row's registers, so
     their canonical orders almost always correspond."""
     P = a.rf_pos.shape[1]
-    c = sum(column_distance(a.rf_pos[0, p], (a.rf_pos_zero[0, p], a.rf_pos_one[0, p]),
-                            b.rf_pos[0, p], (b.rf_pos_zero[0, p], b.rf_pos_one[0, p])) ** 2
-            for p in range(P))
+    bound = lambda z0, o0, z1, o1: max_distance(KnownBits(int(z0), int(o0)), KnownBits(int(z1), int(o1)))
+    pos = _column_distances(a.rf_pos[0], b.rf_pos[0],
+                            [bound(a.rf_pos_zero[0, p], a.rf_pos_one[0, p],
+                                   b.rf_pos_zero[0, p], b.rf_pos_one[0, p]) for p in range(P)])
+    c = 0
+    for v in pos:
+        c += float(v) ** 2
     K = a.rf_wo.shape[1]
+    pairs = [(i, j) for i in range(K) for j in range(K) if i < a.n_wo and j < b.n_wo]
+    D = {}
+    if pairs:
+        dw = _column_distances(np.stack([a.rf_wo[0, i] for i, _ in pairs]),
+                               np.stack([b.rf_wo[0, j] for _, j in pairs]),
+                               [bound(a.rf_wo_zero[i], a.rf_wo_one[i], b.rf_wo_zero[j], b.rf_wo_one[j])
+                                for i, j in pairs])
+        D = {ij: float(v) ** 2 for ij, v in zip(pairs, dw)}
     M = np.zeros((K, K))
     for i in range(K):
         for j in range(K):
             ra, rb = i < a.n_wo, j < b.n_wo
-            if ra and rb:
-                M[i, j] = column_distance(a.rf_wo[0, i], (a.rf_wo_zero[i], a.rf_wo_one[i]),
-                                          b.rf_wo[0, j], (b.rf_wo_zero[j], b.rf_wo_one[j])) ** 2
-            else:
-                M[i, j] = a.rf_wo_free[i] * ra + b.rf_wo_free[j] * rb
+            M[i, j] = D[(i, j)] if (ra and rb) else a.rf_wo_free[i] * ra + b.rf_wo_free[j] * rb
     w = min(sum(M[i, t[i]] for i in range(K)) for t in itertools.permutations(range(K)))
     return float(np.tanh(np.sqrt(max(c + w, 0.0))))
 
@@ -952,6 +970,14 @@ def _input_thresholds(chunk, roles):
     return out
 
 
+@functools.lru_cache(maxsize=None)
+def _prior_bits(P):
+    """Known bits of the bound states' columns 1..P, the same for every
+    chunk: a position's value before the chunk."""
+    b = bound_states()
+    return tuple(observed_bits(b[:, p + 1]) for p in range(P))
+
+
 def _register_file_fields(execute, roles, outs, max_len, own, w, canonical_only=False):
     """The behavioral distance's fields of one chunk (Precomputed.rf_*) and
     the behaviour anchor's (fr_*): `execute(states)` runs it, `roles` are its
@@ -978,8 +1004,16 @@ def _register_file_fields(execute, roles, outs, max_len, own, w, canonical_only=
 
     b = bound_states()
     fb = execute(place(b, 0))
-    role_bits = [observed_bits(fb[:, r]) for r in roles]
-    prior_bits = [observed_bits(b[:, p + 1]) for p in range(P)]
+    # The known bits of the registers needed, in one reduction
+    # (`observed_bits`, column by column).
+    need = list(roles) + wonly
+    u = fb[:, need].astype(np.int64) & 0xFFFFFFFF
+    zeros = np.bitwise_and.reduce(~u & 0xFFFFFFFF, axis=0)
+    ones = np.bitwise_and.reduce(u, axis=0)
+    at = {r: k for k, r in enumerate(need)}
+    known = lambda r: (int(zeros[at[r]]), int(ones[at[r]]))
+    role_bits = [known(r) for r in roles]
+    prior_bits = _prior_bits(P)
     rf_pos_zero = np.zeros((len(perms), P), dtype=np.int64)
     rf_pos_one = np.zeros((len(perms), P), dtype=np.int64)
     for s, pm in enumerate(perms):
@@ -990,11 +1024,14 @@ def _register_file_fields(execute, roles, outs, max_len, own, w, canonical_only=
     rf_wo_zero = np.zeros(max_len, dtype=np.int64)
     rf_wo_one = np.zeros(max_len, dtype=np.int64)
     rf_wo_free = np.zeros(max_len, dtype=np.float32)
-    fresh = observed_bits(b[:, FRESH_COL])
-    for j, r in enumerate(wonly):
-        z, o = observed_bits(fb[:, r])
-        rf_wo_zero[j], rf_wo_one[j] = z, o
-        rf_wo_free[j] = column_distance(rf_wo[0, j], (z, o), w[:, FRESH_COL], fresh) ** 2
+    fresh = KnownBits(*_prior_bits(FRESH_COL)[FRESH_COL - 1])
+    if wonly:
+        bits = [known(r) for r in wonly]
+        free = _column_distances(rf_wo[0, :len(wonly)], np.broadcast_to(w[:, FRESH_COL], (len(wonly), w.shape[0])),
+                                 [max_distance(KnownBits(*zo), fresh) for zo in bits])
+        for j, (z, o) in enumerate(bits):
+            rf_wo_zero[j], rf_wo_one[j] = z, o
+            rf_wo_free[j] = float(free[j]) ** 2
     return dict(rf_pos=rf_pos, rf_pos_zero=rf_pos_zero, rf_pos_one=rf_pos_one,
                 rf_wo=rf_wo, rf_wo_zero=rf_wo_zero, rf_wo_one=rf_wo_one,
                 rf_wo_free=rf_wo_free, n_wo=len(wonly),

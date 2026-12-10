@@ -48,15 +48,15 @@ def _relabel(keys):
     return {i: order.index(k) for i, k in keys.items()}
 
 
-def canonical_inputs(inputs, run, rank, own):
+def canonical_inputs(inputs, execute, outs, rank):
     """The inputs the function depends on, in canonical order.
 
-    inputs: candidate input registers; run(regs (n, 32) int32) -> (n, outs)
-    int64 executes the chunk; rank(r) is a rename-invariant key (the leaf's
-    colour) that chooses which member of a tied class is singled out.
-    own(regs) -> (n, 32) is the register file after the chunk: an input's own
-    register's final value joins its fingerprint, so an input the chunk
-    overwrites is told from one it leaves in place."""
+    inputs: candidate input registers; execute(regs (n, 32) int32) -> (n, 32)
+    is the register file after the chunk, and `outs` the registers it writes,
+    whose values are the fingerprints; an input's own register's final value
+    joins its fingerprint, so an input the chunk overwrites is told from one
+    it leaves in place. rank(r) is a rename-invariant key (the leaf's colour)
+    that chooses which member of a tied class is singled out."""
     F = _family()
     T = F.shape[0]
 
@@ -70,9 +70,10 @@ def canonical_inputs(inputs, run, rank, own):
         for r, col in assign.items():
             regs[a, :, r] = F[:, col]
     flat = regs.reshape(-1, 32)
-    outs = run(flat).reshape(len(assigns), T, -1)
+    final = execute(flat)
     n = len(inputs)
-    mine = (own(flat)[:, inputs].astype(np.int64) & _M).reshape(len(assigns), T, n)
+    mine = (final[:, inputs].astype(np.int64) & _M).reshape(len(assigns), T, n)
+    outs = (final[:, outs].astype(np.int64) & _M).reshape(len(assigns), T, -1)
     base = outs[0]
     U = dict(zip(inputs, outs[1:1 + n]))
     Q = dict(zip(inputs, outs[1 + n:1 + 2 * n]))
