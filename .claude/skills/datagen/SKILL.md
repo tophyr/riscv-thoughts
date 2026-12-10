@@ -59,10 +59,10 @@ python -m datagen --gen-count 0`.)
 Generation flags are first-class — there is no `--` separator.
 
 Two cells are the whole catalogue: the T2 cell below ("Current T2 config") and
-the T1 cell after it ("T1 config"). T2 keeps the GPU saturated with local
-generators; T1 needs odin's pool — front the trainer with `multinode_gen.sh`
-(see "Multinode / remote generation"), which takes the generation flags as
-env vars, with the same `| trainer` tail. `--count N`
+the T1 cell after it ("T1 config"). Both need odin's pool beside local
+generators — front the trainer with `multinode_gen.sh` (see "Multinode /
+remote generation"), which takes the generation flags as env vars, with the
+same `| trainer` tail. `--count N`
 emits exactly N batches, then closes stdout and reaps the whole worker pool.
 
 `--n-steps` only shapes the cosine-LR schedule and the ETA display — it is NOT a
@@ -77,9 +77,8 @@ prediction reads the essence, at every tier (RISCV_DESIGN, "Value prediction
 reads the essence").
 
 ```bash
-python -m datagen --rule "cap=$LEN" --batch-size 128 --n-states 8 \
-    --config configs/instr_alu_writers_chain010_degen025_aim050_nb16.json \
-    --gen-count 26 --count "$STEPS" \
+RULE="cap=$LEN" BATCH_SIZE=128 REMOTE_GEN=96 LOCAL_GEN=24 \
+  CONFIG=configs/instr_alu_writers_chain010_degen025_aim050_nb16.json ./multinode_gen.sh "$STEPS" \
   | python scripts/train_t2_encoder.py --t1-model runs/t1_anchor_nb16_s256_b128/encoder.pt \
     --d-out 512 --d-event 16 --op-cell-depth 4 --vp-head-depth 12 \
     --n-pool-heads 16 --route binding --distance-weight 1.0 --anchor-weight 1.0 \
@@ -94,9 +93,12 @@ row that only the behaviour anchor sees, with the behavioral distance term on
 LayerNorm; a plain Linear+ReLU stack cannot evaluate a composed chunk exactly
 even from a perfect description, EXPERIMENT_LOG, "T2 faithfulness", finding
 34). The chain rate is necessary for the composed slots (finding 30). The
-cell runs at 77–84 ms/step and peaks at about 22 GiB of the 24 GiB card, most
-of it Φ's per-(state, output, input) encoding of every row and neighbour;
-26 local generators keep up (about 1.1 s per batch per core). Cells are
+cell takes 20 ms/step on the GPU and peaks at about 4 GiB; about half the
+step is the behaviour anchor Φ, whose relational layer is a fused Triton kernel
+(`compressor/phi_kernel.py`) that never writes its per-(state, output,
+input) pairs to memory. A batch takes about 1 s per core to generate, so the
+cell needs about 50 batches/s, more than odin's pool with local workers
+beside it supplies (live, 23–28 ms/step). Cells are
 compared at equal rows seen: 3M steps at 128 rows is the 1M-step schedule at
 384 that earlier cells were judged at, and the learning rate and warmup are
 scaled with the batch from 3·10⁻⁴ and 10k. Value prediction still improves
@@ -165,12 +167,14 @@ core, whose Φ is 64 wide. Its vp head has three hidden layers (the trainer's
 default) of the residual-with-LayerNorm form every vp head takes, the
 smallest depth with which T1 reaches exact vp at held-out anchors, and that
 takes the 500k-step schedule at 384 rows (EXPERIMENT_LOG, "T2 faithfulness",
-finding 33), here 1.5M steps at 128. A T1 batch generates in about 0.7 s per
-core, so local generators starve the trainer (45–50 ms/step); with odin's
-pool it runs at 21 ms/step, about 9 h.
+finding 33), here 1.5M steps at 128. Its GPU step is 10 ms, but a batch
+generates in about 0.6 s per core, so generation sets the pace: about 16
+ms/step with 96 workers on odin and 24 local, about 7 h. Most of a batch's
+generation is its neighbours' records (`_neighbour_records`), one
+`precompute_chunk` each.
 
 ```bash
-RULE=single BATCH_SIZE=128 REMOTE_GEN=96 LOCAL_GEN=0 \
+RULE=single BATCH_SIZE=128 REMOTE_GEN=96 LOCAL_GEN=24 \
   CONFIG=configs/instr_alu_writers_degen025_aim050_nb16.json ./multinode_gen.sh 1500000 \
   | python scripts/train_encoder.py --d-model 128 --n-heads 4 --n-layers 2 \
     --d-out 64 --max-window 32 --vp-head-depth 3 --distance-weight 1.0 \
@@ -462,13 +466,12 @@ by its directory name.
   as a floor check, and re-measure both whenever the cell's configuration
   changes — a figure from one configuration says nothing about another.
 
-  **A batch is about 0.7 MiB at len=1 and 2 MiB at len=2 on the wire**, 128
+  **A batch is about 0.8 MiB at len=1 and 2 MiB at len=2 on the wire**, 128
   rows with 16 neighbours each at 8 anchor states, zlib-compressed. Both fit
   the odin link (111 MB/s) at the trainers' rates. One core generates a len-2
-  batch in about 1.1 s and a len-1 batch in about 0.7 s (each neighbour's
-  executions and its distance target), so T2 runs on 26 local workers piped
-  straight to the trainer, as `scripts/run_t2.sh` does, while T1, whose steps
-  are four times faster, needs odin's pool. Check GPU utilisation either way, right after
+  batch in about 1 s and a len-1 batch in about 0.6 s (each neighbour's
+  executions and its distance target), so both tiers generate on odin with
+  local workers beside it, as `scripts/run_t2.sh` does by default. Check GPU utilisation either way, right after
   launch: sustained utilisation below about 90% is a bottleneck to fix before
   the run continues, not one to note for later. A trainer pegged on CPU with
   idle generators is dispatch-bound; an idle trainer with pegged generators is
@@ -486,6 +489,17 @@ by its directory name.
   of a shared queue; when the trainer is the bottleneck each source gets
   about an equal share of reads, so many local workers leave the remote pool
   backpressured and idle. Keep `LOCAL_GEN` small beside a remote pool.
+
+  **How many workers.** Generation is CPU-bound and scales with physical
+  cores, then with clock speed. On odin (64 cores, 128 threads) a T2 batch
+  stream gives about 0.47 batches/s per worker up to 32 workers at 4.0 GHz;
+  with all 64 cores busy the package drops to 3.1 GHz and each worker to 0.35
+  — the same work per cycle, so the workers are not contending for cache or
+  memory — and hyperthreads add about 6% (2.8 GHz at 128). Total: 22.5 / 24.1
+  / 23.9 batches/s at 64 / 96 / 128 workers; use 96. This machine (16 cores,
+  32 threads) gives 6.4 / 10.8 / 12.7 / 13.3 batches/s at 8 / 16 / 24 / 32
+  workers; beside a trainer, 24. Together about 36 T2 batches/s, below the
+  50/s a 20 ms step needs: the generator, not the worker count, is the limit.
 
   **Adding remote workers does not raise a rate the GPU is already setting.**
   At `REMOTE_GEN=120`, odin sat at a load average of ~11 out of its 128 cores

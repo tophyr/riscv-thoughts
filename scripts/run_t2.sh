@@ -41,10 +41,11 @@ DIST=${DIST:-1.0}
 # Weight of the behaviour anchor (0 = off): the essence pulled to Φ, a learned
 # function of the chunk's behaviour at its own anchor states.
 ANCHOR=${ANCHOR:-1.0}
-# Local generator workers; with REMOTE_GEN set, generation runs on odin's pool
-# instead (LOCAL_GEN local workers beside it, PORT its link).
+# Generation runs on odin's pool (REMOTE_GEN workers, LOCAL_GEN local ones
+# beside it, PORT its link): a 20 ms step needs about 50 batches/s. With
+# REMOTE_GEN= (empty) it runs locally on GEN workers instead.
 GEN=${GEN:-26}
-REMOTE_GEN=${REMOTE_GEN:-} LOCAL_GEN=${LOCAL_GEN:-0} PORT=${PORT:-6464}
+REMOTE_GEN=${REMOTE_GEN:-96} LOCAL_GEN=${LOCAL_GEN:-24} PORT=${PORT:-6464}
 # The corpus is ONE file: opcode mix, exclude_x0_dest, and the invalidity /
 # chain / degenerate / aim / neighbours blocks all live in it, and no flag can
 # override any of them. A sweep over corpus composition is therefore a config

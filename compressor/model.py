@@ -37,6 +37,7 @@ from emulator import R_TYPE, I_TYPE, B_TYPE, LOAD_TYPE, STORE_TYPE
 from tokenizer import REG_TOKEN_LO, REG_TOKEN_HI
 from datagen import N_REGS, MAX_INPUT_SLOTS, MAX_OUTPUT_SLOTS
 from datagen.signature import WL_ROUNDS
+from compressor.phi_kernel import phi_pool, phi_rel
 
 
 # x0 is the hardwired-zero, non-renameable slot. Register renames permute
@@ -545,18 +546,26 @@ class BehaviourAnchor(nn.Module):
         """fr_in, fr_change (B,P,W), fr_wo (B,K,W) int32, fr_weight (B,W),
         n_wo (B,) -> (B, d_out)."""
         P, K = fr_in.shape[1], fr_wo.shape[1]
-        x = fr_in.transpose(1, 2).long()                                     # (B,W,P)
-        o = torch.cat([(fr_in ^ fr_change).transpose(1, 2), fr_wo.transpose(1, 2)], -1).long()
+        x = fr_in.transpose(1, 2).contiguous()                               # (B,W,P)
+        o = torch.cat([(fr_in ^ fr_change).transpose(1, 2), fr_wo.transpose(1, 2)], -1).contiguous()
         real = torch.cat([torch.ones_like(n_wo).unsqueeze(1).expand(-1, P),
                           (self.slots[:K] < n_wo.unsqueeze(1)).long()],
-                         1).to(self.bias.dtype)                              # (B,O)
+                         1).to(self.bias.dtype).contiguous()                 # (B,O)
         slot = torch.cat([self.slots[:P], self.slots[self.max_positions:self.max_positions + K]])
-        own = 2.0 * ((o.unsqueeze(-1) >> self.shifts) & 1).to(self.bias.dtype) - 1.0
-        h_out = self.own(own) + self.out_emb[slot]                           # (B,W,O,h)
-        h_rel = (self.rel(relational_features(x, o, self.offsets)) + self.out_emb[slot, None]
-                 + self.in_emb[:P])                                          # (B,W,O,P,h)
-        h = ((h_out + torch.relu(h_rel).sum(-2)) * real[:, None, :, None]).sum(-2)
+        emb, inemb = self.out_emb[slot].contiguous(), self.in_emb[:P].contiguous()
+        if x.is_cuda:
+            # The same sum, fused: no per-(output, input) tensor is written.
+            h = phi_rel(x, o, real, self.rel.weight, self.own.weight, emb, inemb)
+        else:
+            x, o = x.long(), o.long()
+            own = 2.0 * ((o.unsqueeze(-1) >> self.shifts) & 1).to(self.bias.dtype) - 1.0
+            h_out = self.own(own) + emb                                      # (B,W,O,h)
+            h_rel = self.rel(relational_features(x, o, self.offsets)) + emb[:, None] + inemb
+            h = ((h_out + torch.relu(h_rel).sum(-2)) * real[:, None, :, None]).sum(-2)
         w = fr_weight / fr_weight.sum(1, keepdim=True).clamp(min=1e-6)
+        if x.is_cuda:
+            lin = self.state[1]
+            return self.out(phi_pool(h, w, self.bias, lin.weight, lin.bias))
         return self.out(torch.einsum('bwh,bw->bh', self.state(h + self.bias), w))
 
 

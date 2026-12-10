@@ -151,21 +151,23 @@ Value prediction and the anchor agree on these chunks (gradient cosine
 is resumable from 900k of its 3M schedule (`train_state.pt` in
 `runs/t2_len2_d512_b128_s3000000_dep4_vp12_pool16_dist1.0_anchor1.0_nb16_s256_alu_writers_chain010_degen025_aim050`).
 
-**Next: make Φ cheap.** A T2 step takes 77–84 ms at about 22 of the card's 24
-GiB, and sustains about 8 TFLOP/s, a tenth of the card's TF32 rate. By the
-FLOP count Φ's relational layer is about two thirds of a step's arithmetic: a
-127-to-64 projection applied to a feature tensor materialized for every row,
-neighbour, state and (output, input) pair — about 1.7 billion values per T2
-step — and built from 64-bit integer bit operations. That makes it
-memory-bound, an inference until a profile confirms it. Profile one compiled
-step (per-kernel time and memory traffic), then restructure the relational
-encoding so the full feature tensor is never materialized (narrower types, or
-building the features inside the projection's kernel), and check BF16
-autocast (branch `experiment/bf16-autocast`, untested). A restructure that
-keeps Φ's parameters lets the 900k run resume on the new code; one that
-changes them needs a new T1. Either way, show the new Φ computes the same
-function as the old on a checkpoint before using it (CLAUDE.md, "A refactor
-or vectorization keeps the math").
+**Speed.** Φ's relational layer is a fused Triton kernel
+(`compressor/phi_kernel.py`) that builds each pair's features in registers
+and never writes per-(state, output, input) tensors to memory; it equals
+the PyTorch form to summation order in FP32 and to the same TF32 rounding
+in training (`compressor/tests/test_phi_kernel.py`); the state MLP and
+weighted mean after it are fused too. A T2 step takes 20 ms at about 4 GiB
+on the GPU (was 80 ms at 22 GiB), but live it runs at 23–28 ms: odin and
+this machine together generate about 36 T2 batches/s at their best worker
+counts (96 and 24, datagen skill), not the 50/s it needs. Finding 80's T2 to 900k steps is about 6½ h, its full 3M schedule
+about 21 h. T1's GPU step is 10 ms but its generation
+sets the pace at about 16 ms (odin's 96 workers and 24 local), about 7 h for
+1.5M steps. Left, by payoff: generation, now the limit at both tiers — 87% of a T1 batch is its
+neighbours' records, one `precompute_chunk` call each, which batching
+across a row's 16 neighbours would cut. On the GPU at T2, the anchor's
+terms (Φ and its vp pass) are about 9 of the 20 ms and the rest of the step
+about 11; Φ's relational kernels pad each state's 6 outputs to 8, a quarter
+of their work.
 
 **Open on this line, after that:**
 - **The shift folds.** Resume the run to its 3M steps (in finding 67 the shift
