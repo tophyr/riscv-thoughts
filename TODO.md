@@ -140,16 +140,16 @@ rows per batch, learning rate and warmup scaled with it, compared at equal rows
 seen. Frozen T1 `runs/t1_anchor_nb16_s256_b128`; the commands are the
 `datagen` skill's and `scripts/run_t2.sh`'s defaults.
 
-**Where it stands** (finding 80, at the rows seen of finding 67's 300k):
-vp 97.57% against finding 67's 98.10%, three-input outputs 81.2% (finding 67:
-73.5%), near-misses separated, aliasing control 0.834 (target 1.02). The
-two-instruction shift folds are undertrained — the essence decodes them 22–46%
-of the time and sits 0.5 from Φ's point, which decodes them 94–100% — and
-their equivalent pairs (0.51–0.54) sit close to their near-misses (0.78).
-Value prediction and the anchor agree on these chunks (gradient cosine
-+0.26), so this is training the encoder has not had, not a conflict. The run
-is resumable from 900k of its 3M schedule (`train_state.pt` in
-`runs/t2_len2_d512_b128_s3000000_dep4_vp12_pool16_dist1.0_anchor1.0_nb16_s256_alu_writers_chain010_degen025_aim050`).
+**Where it stands** (finding 80, at 3M steps, the rows seen of finding 67's
+1M): every probed class collapses against its near-miss — the folds 0.13–0.29
+against 0.50–0.85, the negation flip, doubling twice and add-then-subtract
+0.05–0.14 — and the binding is exact. vp is 99.11% against finding 67's
+99.56%, with three-input outputs ahead (91.4% against 88.0%). The essence
+decodes the two-instruction shift folds 95–98% and sits 0.097 from Φ's point
+on natural chunks (Φ's own spread between draws: 0.071). The aliasing
+control is 0.866, short of its behaviour (1.05) because Φ places it short. Checkpoints at 900k and 3M are in
+`runs/t2_len2_d512_b128_s3000000_dep4_vp12_pool16_dist1.0_anchor1.0_nb16_s256_alu_writers_chain010_degen025_aim050`
+(`ckpt_900k`, `ckpt_3m`).
 
 **Speed.** Φ's relational layer is a fused Triton kernel
 (`compressor/phi_kernel.py`) that builds each pair's features in registers
@@ -165,21 +165,24 @@ sees no kernels under WSL2.
 Generation's per-chunk records are compiled Rust (`datagen/native`, datagen
 skill), and odin's 96 workers alone feed both tiers: T2 at its GPU floor,
 15 ms/step and about 97% busy (3M steps in about 12½ h, finding 80's 900k
-in about 4 h); T1 at 6 ms/step, about 85% busy (1.5M in about 2½ h). Odin's
-pool supplies about 170 T1 or 65 T2 batches/s, limited by odin's cores, so
-both tiers are at the edge of generation-bound; the gigabit
-link (about 121 MB/s) carries the pool at 80–100 MB/s. A faster step at
-either tier needs cheaper generation: the Python left in a batch is mostly
-the anchor-state draw and aim (`datagen/anchor_states.py`,
-`datagen/aim.py`), about a quarter of a T2 batch's generation time.
+in about 4 h); T1 at 6 ms/step, about 85% busy (1.5M in about 2½ h). In
+steady state odin's pool supplies about 75 T2 or 175 T1 batches/s, against
+the 66 and 167 the steps draw, with every core busy and the gigabit link
+near its ceiling of about 100 MB/s of RVT. A faster step at either tier
+needs both cheaper generation and fewer bytes per batch, or generation on
+the training machine; the Python left in a batch is mostly the anchor-state
+draw and aim (`datagen/anchor_states.py`, `datagen/aim.py`), about a
+quarter of a T2 batch's generation time.
 
 **Open on this line, after that:**
-- **The shift folds.** Resume the run to its 3M steps (in finding 67 the shift
-  folds went from 0.19–0.42 at 300k to 0.06–0.07 at 1M), or raise the
-  fold-shaped chunks' density in the corpus — they come only from the
-  chunk-level degenerate edits. Score folds explicitly: the natural held-out
-  corpus almost never holds them, so its vp does not show them.
-- **vp to the bar** at equal rows seen: 97.57% against 98.10%.
+- **vp to the bar** at equal rows seen: 99.11% against finding 67's 99.56%
+  at 3M steps; the failures concentrate in `ADDI` (96.2%), `XORI` (97.0%) and
+  `ORI` (97.9%) as writing opcode.
+- **The folds' collapse** is looser than their targets: the shift folds sit
+  at 0.23–0.29 equivalent, the essence still 0.24–0.29 from Φ's point there.
+  They come only from the chunk-level degenerate edits; raising their density
+  in the corpus is the lever if training alone does not close it. Score folds
+  explicitly: the natural held-out corpus almost never holds them.
 - **Φ reads an immediate's bits.** Every power-of-two gap reads 0.59–0.67
   whatever its size (`ADDI` 512 against a target of 1.06), though the
   neighbours include powers of two. Next: magnitude features beside the bits
@@ -191,12 +194,21 @@ the anchor-state draw and aim (`datagen/anchor_states.py`,
 - **Attribution.** Finding 80 changed four things at once against finding 79
   (neighbours, 256 states, Φ width, batch size); bisect if a later result
   turns on one of them.
-- **Hidden subset failures.** Natural held-out chunks rarely hold the
-  shapes the equivalence probes build, so their vp hides failures there:
-  `probes/phi_agreement.py` on finding 80's checkpoint has the two-instruction
-  shift folds at 25–44% (Φ's point decodes them) and the negation flip
-  (`SUB t,a,b ; SUB t,x0,t`) at 17% at the essence and at Φ's point alike.
-  The negation flip is not a matter of landing on Φ; not investigated.
+- **The negation flip evaluates at 56%.** `SUB t,a,b ; SUB t,x0,t` is
+  collapsed (0.054), but the vp head is exact on 56% of states, handed the
+  essence or Φ's point alike; its wrong answers are near misses (a median of
+  1 bit wrong), not the sign flip, and it rose from 16% at 900k, so this
+  reads as an evaluator still learning a rare shape (finding 80,
+  `probes/flip_and_alias.py`). Natural held-out chunks almost never hold it,
+  so their vp does not show it; its density in the corpus is the lever if
+  training alone does not close it.
+- **Φ places the aliasing control short.** An operand repeated (`x+x`)
+  against two (`x+y`) sits at Φ 0.84 against a behaviour of 1.05, with the
+  essence on Φ, while unrelated pairs at the same target are placed on it;
+  the shortfall concentrates in chunks holding immediate and shift
+  instructions (finding 80). Not investigated: whether Φ's relational
+  features register one input read twice against two inputs, and how often
+  the neighbours' register edits produce an aliasing pair.
 - **Wiring hazard.** Φ's constant tensors must be module buffers: creating
   one inside the forward is a host copy, which the captured training step
   forbids (the unit tests run uncaptured and miss it; a short compiled smoke

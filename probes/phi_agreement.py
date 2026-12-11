@@ -27,6 +27,9 @@ Anchor states are drawn as in training (8 per row for vp, the anchor's own
 256), not the held-out set.
 
 Usage: phi_agreement.py <t2_dir> <t1_encoder.pt> [n_chunks]
+
+`setup` and the packing and encoding helpers are imported by
+`flip_and_alias.py`.
 """
 import os
 import sys
@@ -47,16 +50,19 @@ from novel_equivalences import KINDS, sample
 from scripts._common import load_frozen_encoder, load_t2, resolve_device
 from tokenizer import decode_instruction
 
-T2_DIR, T1_PATH = sys.argv[1], sys.argv[2]
-N = int(sys.argv[3]) if len(sys.argv) > 3 else 384
 HELDOUT = 'runs/eval/t2_heldout64_len2.rvt'
 FR = ('fr_in', 'fr_change', 'fr_wo', 'fr_weight')
 RF = ('rf_pos', 'rf_pos_zero', 'rf_pos_one', 'rf_wo', 'rf_wo_zero', 'rf_wo_one', 'rf_wo_free', 'n_wo')
-dev = resolve_device('auto')
-t1 = load_frozen_encoder(T1_PATH, dev)
-t2, _ = load_t2(T2_DIR, t1, dev)
-encoder_params = [p for n, p in t2.named_parameters() if n.startswith('core.')]
 arng = np.random.default_rng(7)
+t1 = t2 = dev = encoder_params = None
+
+
+def setup(t2_dir, t1_path):
+    global t1, t2, dev, encoder_params
+    dev = resolve_device('auto')
+    t1 = load_frozen_encoder(t1_path, dev)
+    t2, _ = load_t2(t2_dir, t1, dev)
+    encoder_params = [p for n, p in t2.named_parameters() if n.startswith('core.')]
 
 
 def pack(chunks):
@@ -161,36 +167,43 @@ def heldout_chunks(n):
     return out
 
 
-natural = heldout_chunks(N)
+def main():
+    setup(sys.argv[1], sys.argv[2])
+    N = int(sys.argv[3]) if len(sys.argv) > 3 else 384
+    natural = heldout_chunks(N)
 
-print(f"Φ's noise and the essence's chord to Φ ({len(natural)} natural held-out chunks)")
-print(f'  {"states":>6s}  {"Φ, two draws":>12s}  {"essence to Φ":>12s}')
-d0 = staged(pack(natural))
-_, essence = encode(d0)
-e0 = F.normalize(essence.detach().float(), dim=-1)
-draws = [d0] + [staged(pack(natural)) for _ in range(31)]
-for k in (1, 4, 16):
-    join = lambda ds: dict({n: torch.cat([x[n] for x in ds], -1) for n in FR}, n_wo=ds[0]['n_wo'])
-    a, b = phi(join(draws[:k])), phi(join(draws[16:16 + k]))
-    print(f'  {64 * k:6d}  {float((a - b).norm(dim=-1).mean()):12.4f}  '
-          f'{float((e0 - a).norm(dim=-1).mean()):12.4f}')
+    print(f"Φ's noise and the essence's chord to Φ ({len(natural)} natural held-out chunks)")
+    print(f'  {"states":>6s}  {"Φ, two draws":>12s}  {"essence to Φ":>12s}')
+    d0 = staged(pack(natural))
+    _, essence = encode(d0)
+    e0 = F.normalize(essence.detach().float(), dim=-1)
+    draws = [d0] + [staged(pack(natural)) for _ in range(31)]
+    for k in (1, 4, 16):
+        join = lambda ds: dict({n: torch.cat([x[n] for x in ds], -1) for n in FR}, n_wo=ds[0]['n_wo'])
+        a, b = phi(join(draws[:k])), phi(join(draws[16:16 + k]))
+        print(f'  {64 * k:6d}  {float((a - b).norm(dim=-1).mean()):12.4f}  '
+              f'{float((e0 - a).norm(dim=-1).mean()):12.4f}')
 
-print(f'\nper class ({N} chunks each; equivalent / near-miss chords; vp row-exact at the '
-      f'essence / moved onto Φ / moved at random; vp·anchor gradient cosine on the encoder)')
-print(f'  {"class":13s} {"target":>13s} {"Φ":>13s} {"essence":>13s} {"ess→Φ":>6s}  '
-      f'{"vp":>17s}  {"cos":>6s}')
-for kind in KINDS:
-    trip = [sample(kind) for _ in range(N)]
-    X, Y, Z = ([t[k] for t in trip] for k in range(3))
-    ex, px, track, vps, cos = agreement(X)
-    ey, py = encode(staged(pack(Y)))[1], phi_mean(Y, staged(pack(Y)), 4)
-    ez, pz = encode(staged(pack(Z)))[1], phi_mean(Z, staged(pack(Z)), 4)
-    ey, ez = F.normalize(ey.detach().float(), dim=-1), F.normalize(ez.detach().float(), dim=-1)
-    te, tn = targets(X, Y), targets(Y, Z)
-    ch = lambda a, b: float((a - b).norm(dim=-1).mean())
-    print(f'  {kind:13s} {te.mean():5.3f} / {tn.mean():5.3f} {ch(px, py):5.3f} / {ch(py, pz):5.3f} '
-          f'{ch(ex, ey):5.3f} / {ch(ey, ez):5.3f} {track:6.3f}  '
+    print(f'\nper class ({N} chunks each; equivalent / near-miss chords; vp row-exact at the '
+          f'essence / moved onto Φ / moved at random; vp·anchor gradient cosine on the encoder)')
+    print(f'  {"class":13s} {"target":>13s} {"Φ":>13s} {"essence":>13s} {"ess→Φ":>6s}  '
+          f'{"vp":>17s}  {"cos":>6s}')
+    for kind in KINDS:
+        trip = [sample(kind) for _ in range(N)]
+        X, Y, Z = ([t[k] for t in trip] for k in range(3))
+        ex, px, track, vps, cos = agreement(X)
+        ey, py = encode(staged(pack(Y)))[1], phi_mean(Y, staged(pack(Y)), 4)
+        ez, pz = encode(staged(pack(Z)))[1], phi_mean(Z, staged(pack(Z)), 4)
+        ey, ez = F.normalize(ey.detach().float(), dim=-1), F.normalize(ez.detach().float(), dim=-1)
+        te, tn = targets(X, Y), targets(Y, Z)
+        ch = lambda a, b: float((a - b).norm(dim=-1).mean())
+        print(f'  {kind:13s} {te.mean():5.3f} / {tn.mean():5.3f} {ch(px, py):5.3f} / {ch(py, pz):5.3f} '
+              f'{ch(ex, ey):5.3f} / {ch(ey, ez):5.3f} {track:6.3f}  '
+              f'{vps[0]:.3f}/{vps[1]:.3f}/{vps[2]:.3f}  {cos:+6.3f}')
+    _, _, track, vps, cos = agreement(natural)
+    print(f'  {"natural":13s} {"":13s} {"":13s} {"":13s} {track:6.3f}  '
           f'{vps[0]:.3f}/{vps[1]:.3f}/{vps[2]:.3f}  {cos:+6.3f}')
-_, _, track, vps, cos = agreement(natural)
-print(f'  {"natural":13s} {"":13s} {"":13s} {"":13s} {track:6.3f}  '
-      f'{vps[0]:.3f}/{vps[1]:.3f}/{vps[2]:.3f}  {cos:+6.3f}')
+
+
+if __name__ == '__main__':
+    main()

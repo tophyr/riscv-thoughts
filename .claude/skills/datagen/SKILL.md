@@ -114,7 +114,8 @@ cell takes 15 ms/step on the GPU and peaks at about 4 GiB; about half the
 step is the behaviour anchor Φ, whose relational layer is a fused Triton kernel
 (`compressor/phi_kernel.py`) that never writes its per-(state, output,
 input) pairs to memory. Odin's 96 workers alone keep it there (live, 15
-ms/step, GPU about 97% busy), with almost nothing to spare; local workers beside the trainer slow it, by
+ms/step, GPU about 97% busy); the pool supplies about 75 batches/s in steady
+state against the 66 the step draws; local workers beside the trainer slow it, by
 taking the CPU its per-step host work needs (26–28 ms/step with 24). Cells are
 compared at equal rows seen: 3M steps at 128 rows is the 1M-step schedule at
 384 that earlier cells were judged at, and the learning rate and warmup are
@@ -185,8 +186,8 @@ default) of the residual-with-LayerNorm form every vp head takes, the
 smallest depth with which T1 reaches exact vp at held-out anchors, and that
 takes the 500k-step schedule at 384 rows (EXPERIMENT_LOG, "T2 faithfulness",
 finding 33), here 1.5M steps at 128. It runs at 6 ms/step with 96 workers on
-odin and none local, about 2½ h; the GPU is about 85% busy, because odin's
-pool (about 170 batches/s) is at the edge of what the step draws.
+odin and none local, about 2½ h, with the GPU about 85% busy; the pool
+supplies about 175 batches/s against the 167 the step draws.
 
 ```bash
 RULE=single BATCH_SIZE=128 REMOTE_GEN=96 LOCAL_GEN=0 \
@@ -472,8 +473,9 @@ by its directory name.
   `LOCAL_GEN` (default **0**): local datagen contends with a local GPU
   trainer's per-step host work, so the default offloads EVERY worker to odin;
   bump `LOCAL_GEN>0` only when writing a corpus to disk with no local trainer.
-  At 96 workers odin's pool supplies about 170 T1 or 65 T2 batches/s, limited
-  by its cores (load average about 85) rather than the link. Judge saturation by GPU utilisation sampled finer than the
+  At 96 workers, in steady state (after a few minutes' warm-up, which reads
+  low), odin's pool supplies about 175 T1 or 75 T2 batches/s with every core
+  busy (load average 96) and the link near its ceiling. Judge saturation by GPU utilisation sampled finer than the
   step-log cadence — `nvidia-smi --query-gpu=utilization.gpu --format=csv
   -lms 100` — because a stall at every log line beats against a 1 s sampler
   and reads as an occasional dip; use ms/step against the same config's figure
@@ -482,8 +484,8 @@ by its directory name.
 
   **A batch is about 0.57 MB at len=1 and 1.28 MB at len=2 on the wire**, 128
   rows with 16 neighbours each at 8 anchor states (7.4 and 19 MB raw). The
-  link is gigabit, a hard limit at about 121 MB/s, and the trainers' GPU
-  floors draw about 80 MB/s at T1 and 65 MB/s at T2. Bytes per batch
+  link is gigabit, a hard limit at about 100 MB/s of RVT, and the trainers
+  draw about 95 MB/s at T1 (6 ms/step) and 85 MB/s at T2 (15 ms/step). Bytes per batch
   decide how fast a step the link can feed: the shuffle and zstd's 16 MiB
   window (which lets a neighbour's record match its row's) make a batch 27%
   (len=1) and 39% (len=2) smaller than zlib alone does. The neighbours' written-only values
@@ -576,7 +578,7 @@ Remote operational facts:
   (survives ssh teardown — read it for post-mortems).
 - **The remote stream crosses `nc` as is**, RVT bytes already compressed
   per batch; a stream codec on top gains nothing (lz4 measured 3%). The
-  odin↔thor link is gigabit, about 121 MB/s through this transport (ignore
+  odin↔thor link is gigabit, about 100 MB/s of RVT through this transport (ignore
   the 10 Gb/s the WSL2 virtual adapter reports in
   `/sys/class/net/eth0/speed`).
 - **NVML cannot enumerate GPU processes under WSL2.** `nvidia-smi

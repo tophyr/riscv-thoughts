@@ -23,11 +23,11 @@ functions almost never share a batch (75). Near copies of each row placed in
 the batch calibrate that range (76, 77); a comparison's threshold must not be
 moved in them, and Φ's bitwise features read a power-of-two gap as near. Φ
 then had to be made decodable by the evaluator itself (78, 79). In the
-current design (80) each row brings 16 neighbours only Φ sees, Φ reads 256
-states, and a T2 at equal rows seen reaches 97.57% vp against the fixed-record
-Φ's 98.10%, three-input outputs at 81%; its two-instruction shift folds are
-undertrained, with value prediction and the anchor agreeing on where the
-essence should go.
+current design (80) each row brings 16 neighbours only Φ sees and Φ reads 256
+states; a T2 trained to 3M steps collapses every probed class and decodes
+the shift folds, at 99.11% vp against the fixed-record Φ's 99.56% at equal
+rows seen (three-input outputs 91.4% against 88.0%), and the negation flip
+decodes at 56%.
 
 ## Findings
 
@@ -478,62 +478,90 @@ targets, and the essence sits no closer to Φ. Every run of the
 expectation Φ is below finding 67's 98.10% at 300k, the companion-free
 ones of finding 75 included (96.65%, 97.04%). One seed.
 
-**80. Φ-only neighbours at 256 states raise vp and loosen the folds'
-collapse; on fold-shaped chunks the essence has not yet reached Φ's point,
-which value prediction and the anchor agree on.** Each real row
-brings 16 neighbours only Φ sees, recorded at the row's own anchor states
-(`neighbour_edits`, `datagen/generate.py`, octave-stratified immediate moves
-with powers of two, a quarter register edits, comparison thresholds never
-moved; `Batch.nb_*`), their distance targets computed in the generator at
-the canonical placement (`pair_distance`, `datagen/compare.py`) and averaged
-apart from the real-row pairs (`neighbour_distance_loss`); Φ reads 256
-states per row, is 64 wide (`_ANCHOR_HIDDEN`), and is decoded by the vp head
-(finding 79); no in-batch companions; 128 real rows per batch, learning rate
-1.73·10⁻⁴, warmup 30k, a 3M-step schedule. T1
-`runs/t1_anchor_nb16_s256_b128` (1.5M steps): vp 99.9998%, partner groups
-0.0019–0.0240, aliasing 1.111 / 1.124, threshold grading 0.296. Its essence
-follows Φ within 0.005 and grades generic immediate gaps near their targets,
-but every power-of-two gap reads 0.59–0.67 whatever its size (`ADDI` 16 /
-64 / 256 / 512: 0.59 / 0.66 / 0.64 / 0.65 against targets 0.90–1.06). T2
-over it scored at 900k steps, the rows seen of finding 79 at 300k
-(`runs/t2_len2_d512_b128_s3000000_dep4_vp12_pool16_dist1.0_anchor1.0_nb16_s256_alu_writers_chain010_degen025_aim050/ckpt_900k`),
-77–84 ms/step:
+**80. Φ-only neighbours at 256 states: at 3M steps every probed class
+collapses and the essence decodes the shift folds; vp trails the
+fixed-record Φ's at equal rows seen, and the negation flip decodes at
+56%.** Each real row brings 16 neighbours only Φ sees, recorded at the
+row's own anchor states (`neighbour_edits`, `datagen/generate.py`,
+octave-stratified immediate moves with powers of two, a quarter register
+edits, comparison thresholds never moved; `Batch.nb_*`), their distance
+targets computed in the generator at the canonical placement
+(`pair_distance`, `datagen/compare.py`) and averaged apart from the
+real-row pairs (`neighbour_distance_loss`); Φ reads 256 states per row, is
+64 wide (`_ANCHOR_HIDDEN`), and is decoded by the vp head (finding 79); no
+in-batch companions; 128 real rows per batch, learning rate 1.73·10⁻⁴,
+warmup 30k, a 3M-step schedule. T1 `runs/t1_anchor_nb16_s256_b128` (1.5M
+steps): vp 99.9998%, partner groups 0.0019–0.0240, aliasing 1.111 / 1.124,
+threshold grading 0.296. Its essence follows Φ within 0.005 and grades
+generic immediate gaps near their targets, but every power-of-two gap reads
+0.59–0.67 whatever its size (`ADDI` 16 / 64 / 256 / 512: 0.59 / 0.66 / 0.64
+/ 0.65 against targets 0.90–1.06). T2 over it,
+`runs/t2_len2_d512_b128_s3000000_dep4_vp12_pool16_dist1.0_anchor1.0_nb16_s256_alu_writers_chain010_degen025_aim050`,
+scored at 900k steps (`ckpt_900k`, the rows seen of finding 67's 300k) and
+at 3M (`ckpt_3m`, the rows seen of its 1M). Steps 900k–3M drew their
+instruction stream from generator seed 900000 (`resume_900k.json` in the
+run directory), so no batch repeats one of the first 900k:
 
-| at equal rows seen | neighbours | finding 79 | finding 67 |
-|---|---|---|---|
-| vp exact | 97.57% | 95.87% | 98.10% |
-| — outputs depending on 3 / 2 / 1 / 0 inputs | 81.2 / 98.7 / 96.7 / 99.3% | 69.2% (3) | 73.5% (3) |
-| `ANDI` / `SLLI` / `SRLI` fold, equivalent / near-miss | 0.235/0.543, 0.542/0.783, 0.510/0.781 | 0.141/0.459, 0.298/1.018, 0.330/0.945 | 0.106/0.728, 0.355/0.853, 0.296/0.739 |
-| negation flip / doubling twice / add then subtract, equivalent | 0.079 / 0.180 / 0.184 | 0.167 / 0.121 / 0.064 | — |
-| commutative swap on a shared operand | 0.107 | 0.077 | 0.021 |
-| aliasing control / unrelated | 0.834 / 1.265 | 0.785 / 1.255 | 0.722 / 1.246 |
+| | 900k | finding 79 | finding 67, 300k | 3M | finding 67, 1M |
+|---|---|---|---|---|---|
+| vp exact | 97.57% | 95.87% | 98.10% | 99.11% | 99.56% |
+| — outputs depending on 3 / 2 / 1 / 0 inputs | 81.2 / 98.7 / 96.7 / 99.3% | 69.2% (3) | 73.5% (3) | 91.4 / 99.7 / 98.6 / 99.9% | 88.0 / 99.5 / 99.8 / 100% |
+| `ANDI` / `SLLI` / `SRLI` fold, equivalent / near-miss | 0.235/0.543, 0.542/0.783, 0.510/0.781 | 0.141/0.459, 0.298/1.018, 0.330/0.945 | 0.106/0.728, 0.355/0.853, 0.296/0.739 | 0.133/0.498, 0.285/0.845, 0.226/0.820 | — |
+| negation flip / doubling twice / add then subtract, equivalent | 0.079 / 0.180 / 0.184 | 0.167 / 0.121 / 0.064 | — | 0.054 / 0.137 / 0.069 | — |
+| commutative swap on a shared operand | 0.107 | 0.077 | 0.021 | 0.090 | 0.007 |
+| aliasing control / unrelated | 0.834 / 1.265 | 0.785 / 1.255 | 0.722 / 1.246 | 0.866 / 1.270 | 0.727 / 1.249 |
 
-Per class (300 pairs; Φ from one draw of 256 states), Φ puts equivalent
-pairs at 0.09–0.16 and near-misses at 0.59–1.14, while the essence sits
-0.33–0.34 from Φ's point on the shift folds and 0.12–0.22 on the others;
-against Φ at 1,024 states the essence sits 0.118 from Φ overall (finding 79:
-about 0.10), and Φ's spread between two samples is 0.085 at 256 states.
-The training loss on value prediction ran at a third of finding 79's at
-equal rows seen.
+(`probes/frame_scorecard.py` on `runs/eval/t2_heldout64_len2.rvt`,
+`probes/novel_equivalences.py`; binding exact on every chunk at both steps.
+The finding 67 1M column comes from its own table, where these
+novel-equivalence probes were not run.) At equal rows seen the three-input
+outputs pass finding 67's and vp as a whole does not; the partner rewrites
+sit at 0.0025–0.17 equivalent against 0.59–0.74 near-miss
+(`probes/partner_chunks.py`).
 
-The losses shaping the essence do not conflict on these chunks. On 384
-chunks per spelling (anchor states drawn as in training, Φ averaged over 4
-draws), the trained head is handed the essence, the essence moved onto Φ's
-point, or moved the same distance in a random direction; the essence-shaping
-gradients are taken on the encoder's parameters (`core.*`), the anchor's with
-Φ held fixed (fraction of (chunk, state) pairs with every output exact):
+Whether the essence lands on Φ's point and what each decodes (384 chunks
+per class, anchor states drawn as in training, Φ averaged over 4 draws of
+256 states; vp is the fraction of (chunk, state) pairs with every output
+exact when the trained head is handed the essence, the essence moved onto
+Φ's point, or moved as far in a random direction; the gradient cosine is
+between vp's and the anchor's pulls on the encoder, `core.*`;
+`probes/phi_agreement.py`):
 
-| chunks | essence to Φ | essence / onto Φ / random | gradient cosine, vp · anchor |
-|---|---|---|---|
-| `SLLI t,a,s1 ; SLLI t,t,s2` | 0.549 | 0.222 / 0.944 / 0.209 | +0.265 |
-| `SRLI t,a,s1 ; SRLI t,t,s2` | 0.508 | 0.460 / 0.999 / 0.437 | +0.255 |
-| the folded single instructions | 0.10 | 1.000 / 1.000 / 1.000 | — (vp's gradient ≈ 0) |
-| natural held-out chunks | 0.132 | 0.961 / 0.936 / 0.959 | −0.066 |
+| chunks | essence to Φ, 900k / 3M | vp essence / onto Φ / random, 900k | vp essence / onto Φ / random, 3M | cosine, 900k / 3M |
+|---|---|---|---|---|
+| `SLLI t,a,s1 ; SLLI t,t,s2` | 0.557 / 0.286 | 0.220 / 0.945 / 0.206 | 0.950 / 1.000 / 0.774 | +0.286 / −0.042 |
+| `SRLI t,a,s1 ; SRLI t,t,s2` | 0.502 / 0.237 | 0.464 / 0.998 / 0.434 | 0.975 / 1.000 / 0.904 | +0.289 / +0.015 |
+| `SUB t,a,b ; SUB t,x0,t` (negation flip) | 0.100 / 0.059 | 0.163 / 0.162 / 0.159 | 0.564 / 0.557 / 0.558 | +0.208 / −0.097 |
+| natural held-out chunks | 0.133 / 0.097 | 0.962 / 0.929 / 0.956 | 0.985 / 0.980 / 0.969 | −0.080 / −0.009 |
 
-Φ's point decodes the two-instruction shift folds that the essence fails;
-value prediction and the anchor pull the encoder the same way on them, and
-the binding and validity losses contribute no gradient there. The encoder
-evaluates this shape poorly, which the natural held-out corpus — where it
-almost never occurs — does not show in its 97.57%; the corpus produces it
-only through the chunk-level degenerate edits. One seed; four changes at once
-against finding 79 (neighbours, 256 states, Φ width, batch size).
+On natural chunks Φ's spread between two draws is 0.071 at 256 states and
+0.036 at 1,024, and the essence sits 0.086 from Φ at 1,024 states. The
+two-instruction shift folds were undertrained at 900k: value prediction and
+the anchor pulled the encoder the same way on them (cosines +0.29), Φ's
+point already decoded them, and by 3M the essence has moved halfway to it
+and decodes them 95–98%.
+
+Two failures remain at 3M (`probes/flip_and_alias.py`, 384 chunks, 768
+pairs):
+
+- **The negation flip is evaluated imprecisely, not confused.** It is
+  collapsed (0.054) and decodes at 56% whether the head is handed the
+  essence or Φ's point, so the failure is the evaluator's, not the landing.
+  It is exact on every state whose two inputs are equal (16% of states) and
+  on 47.5% of the rest; no wrong answer is the sign-flipped a − b, a wrong
+  answer has a median of 1 bit of 32 wrong (3 at the 90th percentile), and
+  both spellings hand the head a and b at the same canonical positions. The
+  one-instruction equivalent `SUB t,b,a` evaluates exactly on every state.
+  It rose from 16% at 900k.
+- **Φ places the aliasing control too close; the essence follows it.**
+  Against their behavioral-distance targets the aliasing pairs sit at 1.051
+  target, 0.843 Φ, 0.856 essence, short in every target band (Φ 0.83 where
+  the target is 0.9–1.1), while unrelated pairs sit on theirs (1.254 target,
+  1.259 Φ). The shortfall is specific to aliasing, not a compression of far
+  pairs by the distance loss's weighting. On chunks of register-register
+  instructions alone it is far smaller (Φ 0.99 against a target of 1.06),
+  so it concentrates where the chunk also holds immediate and shift
+  instructions. The control rose with training, 0.834 to 0.866.
+
+One seed; four changes at once against finding 79 (neighbours, 256 states,
+Φ width, batch size).
