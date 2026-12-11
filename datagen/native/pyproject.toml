@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "datagen_native"
+version = "0.1.0"
+description = "Rust implementation of datagen's per-chunk records (datagen/compare.py)"
+requires-python = ">=3.10"
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+module-name = "datagen_native"

@@ -1,4 +1,5 @@
 numpy
+zstandard
 scipy
 numexpr
 pytest

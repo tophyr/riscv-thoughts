@@ -92,13 +92,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Ship Python sources over the ssh pipe as a compressed tar stream. We
-# only need the datagen side of the pipeline (datagen + the worker
-# processes it forks), which pulls in datagen/, emulator/, tokenizer/,
-# and the JSON configs. Total payload is well under 100KB.
+# The Rust per-chunk records (datagen/native): built here, current with the
+# sources, and shipped beside them — odin has the same Python and glibc, so the
+# compiled module runs there as built.
+echo "Building datagen_native" >&2
+( cd datagen/native && ../../${PYTHON} -m maturin develop --release -q ) >&2 \
+  || { echo "ERROR: failed to build datagen_native" >&2; exit 1; }
+NATIVE_PKG=$(${PYTHON} -c 'import datagen_native, os; print(os.path.dirname(datagen_native.__file__))')
+
+# Ship sources over the ssh pipe as a compressed tar stream: the datagen side
+# of the pipeline (datagen + the worker processes it forks) pulls in datagen/,
+# emulator/, tokenizer/, the JSON configs and the built datagen_native.
 echo "Shipping sources to ${REMOTE}:${REMOTE_DIR}" >&2
-tar -czf - --exclude='__pycache__' --exclude='*.pyc' --exclude='tests' \
-    datagen emulator tokenizer scripts configs \
+tar -czf - --exclude='__pycache__' --exclude='*.pyc' --exclude='tests' --exclude='target' \
+    datagen emulator tokenizer scripts configs -C "$(dirname "${NATIVE_PKG}")" datagen_native \
   | ssh ${REMOTE} "tar -xzf - -C ${REMOTE_DIR}" \
   || { echo "ERROR: failed to ship sources" >&2; exit 1; }
 
@@ -128,7 +135,7 @@ kill -0 $SSH_PID 2>/dev/null || { echo "ERROR: remote process died" >&2; exit 1;
 # GEN_SEED+i), so no local worker repeats a remote worker's stream.
 ${PYTHON} -m datagen \
     --gen-count ${LOCAL_GEN} \
-    <(nc odin ${PORT} -d | lz4 -dc) \
+    <(nc odin ${PORT} -d) \
     --rule ${RULE} \
     --batch-size ${BATCH_SIZE} \
     --n-states ${N_STATES} \

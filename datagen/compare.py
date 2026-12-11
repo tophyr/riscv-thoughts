@@ -20,6 +20,7 @@ V1 scope: ALU R/I-type, LUI, AUIPC, B-type, JAL, JALR. Memory ops
 
 import functools
 import itertools
+import os
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -30,6 +31,27 @@ from emulator import (
 from .signature import leaf_colours, output_inputs
 from .roles import canonical_inputs
 from .knownbits import KnownBits, column_distance, max_distance, observed_bits
+
+try:
+    import datagen_native as _native_module
+except ImportError:            # not built: the Python implementation below runs
+    _native_module = None
+_NATIVE_READY = []
+
+
+def native():
+    """The Rust implementation of the per-chunk records (datagen/native/),
+    initialised with this module's fixed state families, or None when it is
+    not built or DATAGEN_NATIVE=0 selects the Python implementation."""
+    if _native_module is None or os.environ.get('DATAGEN_NATIVE') == '0':
+        return None
+    if not _NATIVE_READY:
+        from .roles import _family
+        _native_module.init(np.ascontiguousarray(bound_states(), dtype=np.int32),
+                            np.ascontiguousarray(_family(), dtype=np.int32),
+                            np.ascontiguousarray(_READ_WITNESS, dtype=np.int32))
+        _NATIVE_READY.append(True)
+    return _native_module
 
 
 # ---------------------------------------------------------------------------
@@ -798,26 +820,40 @@ def precompute_chunk(chunk, anchor_states, max_len=None, anchor_rng=None,
         raise NotImplementedError(
             'precompute_chunk V1 does not support memory ops (LOAD/STORE)')
 
-    ssa = to_ssa(chunk)
-    live = live_nodes(ssa)
-    _, has_mem_in = _has_anchored_inputs(ssa, live)
-    reg_out, pc_out, mem_out = _split_outputs(ssa)
-    assert mem_out is None and not has_mem_in
-
-    inputs = live_input_regs(ssa, live)
-    pc_explicit = pc_out is not None
-
     # Outputs: every register the chunk writes, even with the value it already
     # held. Calling `ADD x5,x5,x0` a no-op would make the binding targets impose
     # an equivalence (identity == empty chunk) that is the essence's to learn.
-    actual_reg_outs = sorted(reg_out.keys())
-
-    behavioral_inputs = _input_order(chunk)
+    nat = native()
+    if nat is not None:
+        a = nat.Analysis(list(chunk))
+        inputs, pc_explicit = a.inputs, a.pc_explicit
+        actual_reg_outs, behavioral_inputs = a.reg_outs, a.behavioral_inputs
+        outs, deps, colour, roles = a.outs, a.deps, a.colours, a.roles
+        execute = lambda regs: a.execute(np.ascontiguousarray(regs, dtype=np.int32))
+    else:
+        ssa = to_ssa(chunk)
+        live = live_nodes(ssa)
+        _, has_mem_in = _has_anchored_inputs(ssa, live)
+        reg_out, pc_out, mem_out = _split_outputs(ssa)
+        assert mem_out is None and not has_mem_in
+        inputs = live_input_regs(ssa, live)
+        pc_explicit = pc_out is not None
+        actual_reg_outs = sorted(reg_out.keys())
+        behavioral_inputs = _input_order(chunk)
+        # SSA-write-order: sorted by final-write SSA node id (later = later write).
+        outs = sorted(actual_reg_outs, key=lambda r: ssa.output_versions[r])[:MAX_OUTPUT_SLOTS]
+        deps = output_inputs(chunk)
+        colour = leaf_colours(chunk)
+        execute = lambda regs: _eval_ssa_numpy(ssa, len(chunk), regs, live)[0]
+        roles = (canonical_inputs(sorted({x for r in outs for x in deps[r]}), execute, outs,
+                                  lambda r: (colour.get(r, ''), r))
+                 if outs else [])
+    rank = lambda r: (colour.get(r, ''), r)
 
     # The structured draw lands on the chunk's actual inputs; execution is on
     # that register file as it is, so the targets are raw register values.
     state = _canonical_state(anchor_states, behavioral_inputs, _CANON_POSITIONS)
-    out_regs, _ = _eval_ssa_numpy(ssa, len(chunk), state, live)
+    out_regs = execute(state)
 
     out_inputs = np.full((MAX_OUTPUT_SLOTS, MAX_INPUT_SLOTS), AUX_CE_IGNORE,
                          dtype=np.int8)
@@ -834,20 +870,9 @@ def precompute_chunk(chunk, anchor_states, max_len=None, anchor_rng=None,
     for i, r in enumerate(behavioral_inputs[:MAX_INPUT_SLOTS]):
         in_slot_regs[i] = r
 
-    # SSA-write-order: sort the written regs by their final-
-    # write SSA node id (later id = later write).
-    write_ordered = sorted(actual_reg_outs,
-                           key=lambda r: ssa.output_versions[r])
     out_slot_regs = np.full(MAX_OUTPUT_SLOTS, AUX_CE_IGNORE, dtype=np.int8)
-    deps = output_inputs(chunk)
     n_states, K = state.shape[0], len(chunk)
     out_values = np.zeros((n_states, K), dtype=np.int32)
-    outs = write_ordered[:MAX_OUTPUT_SLOTS]
-    execute = lambda regs: _eval_ssa_numpy(ssa, len(chunk), regs, live)[0]
-    colour = leaf_colours(chunk)
-    rank = lambda r: (colour.get(r, ''), r)
-    roles = (canonical_inputs(sorted({x for r in outs for x in deps[r]}), execute, outs, rank)
-             if outs else [])
     # Each output's inputs in canonical role order, the evaluator's positions;
     # an input the fingerprints show no effect of follows, by colour.
     position = {r: p for p, r in enumerate(roles)}
@@ -870,7 +895,11 @@ def precompute_chunk(chunk, anchor_states, max_len=None, anchor_rng=None,
                                  _input_thresholds(chunk, roles))
         own = np.zeros((N_FRESH, N_REGS), dtype=np.int32)
         own[:, 1:n_positions(L) + 1] = x
-    rf = _register_file_fields(execute, roles, outs, L, own, w, canonical_only)
+    if nat is not None:
+        rf = a.records(np.ascontiguousarray(own, dtype=np.int32), np.ascontiguousarray(w, dtype=np.int32),
+                       L, canonical_only)
+    else:
+        rf = _register_file_fields(execute, roles, outs, L, own, w, canonical_only)
     rf['fr_weight'] = weight.astype(np.float32)
     return Precomputed(
         inputs=inputs,

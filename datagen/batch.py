@@ -23,7 +23,7 @@ generation time when the source list[Instruction] is still in hand.
 
 import itertools
 import struct
-import zlib
+import threading
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,7 +33,7 @@ from tokenizer.tokenizer import MAX_INSTR_TOKENS
 
 from .compare import (
     AUX_CE_IGNORE, MAX_INPUT_SLOTS, MAX_OUTPUT_SLOTS, N_FRESH, N_REGS, N_WITNESS,
-    n_positions, pair_distance, placements, precompute_chunk,
+    n_positions, native, pair_distance, placements, precompute_chunk, witness_states,
 )
 from .generate import (
     chain_group, collect_groups, degenerate_chunk, degenerate_operands,
@@ -65,13 +65,34 @@ class BinaryFormat:
       prefix: 4-byte magic + N dtype chars
       header: one uint32 per symbolic dimension
       length: uint64, the compressed body's size
-      body:   the body fields as contiguous raw arrays, zlib-compressed
-              (level 1). The distance fields repeat shared witness columns
-              across positions and placements, so a len-2 batch shrinks about
-              18x, and a trainer's main thread moves only the compressed bytes.
+      body:   the body fields as contiguous raw arrays, concatenated,
+              byte-shuffled as 4-byte words (byte k of every word stored
+              together; a tail of fewer than 4 bytes left in place), then one
+              zstd frame (level 3, a 16 MiB window, so a neighbour's record
+              can match its row's). Shuffling puts the high bytes of small
+              values and padding into long runs; a batch shrinks about 13x,
+              and the odin link, not generation, caps the remote rate.
     """
 
     _LEN = struct.Struct('<Q')
+    _codecs = threading.local()     # zstd contexts are not thread-safe
+
+    @classmethod
+    def _codec(cls):
+        c = cls._codecs
+        if not hasattr(c, 'enc'):
+            import zstandard
+            c.enc = zstandard.ZstdCompressor(compression_params=(
+                zstandard.ZstdCompressionParameters.from_level(3, window_log=24)))
+            c.dec = zstandard.ZstdDecompressor()
+        return c
+
+    @staticmethod
+    def _shuffle(raw, inverse=False):
+        m = len(raw) // 4 * 4
+        words = np.frombuffer(raw, dtype=np.uint8, count=m)
+        planes = words.reshape(4, -1) if inverse else words.reshape(-1, 4)
+        return planes.T.tobytes() + raw[m:]
 
     def __init__(self, magic, header_fields, body_fields, header_bounds=None):
         if len(magic) != 4:
@@ -191,9 +212,9 @@ class BinaryFormat:
         f.write(self._prefix_struct.pack(self.magic, self._dtype_chars))
         f.write(self._header_struct.pack(
             *[header[n] for n in self.header_fields]))
-        body = zlib.compress(b''.join(
+        body = self._codec().enc.compress(self._shuffle(b''.join(
             np.ascontiguousarray(getattr(batch, fld.name)).tobytes()
-            for fld in self.body_fields), 1)
+            for fld in self.body_fields)))
         f.write(self._LEN.pack(len(body)))
         f.write(body)
 
@@ -223,18 +244,19 @@ class BinaryFormat:
         header_vals = self._header_struct.unpack(header_buf)
         self._check_header_bounds(header_vals)
         header = dict(zip(self.header_fields, header_vals))
-        raw = zlib.decompress(self._read_body(f, header_vals)[self._LEN.size:])
+        raw = self._shuffle(self._codec().dec.decompress(
+            self._read_body(f, header_vals)[self._LEN.size:],
+            max_output_size=self.body_size(*header_vals)), inverse=True)
         if len(raw) != self.body_size(*header_vals):
             raise ValueError(f'Invalid {self.name} body: {len(raw)} bytes, '
                              f'header implies {self.body_size(*header_vals)}')
         kwargs, off = {}, 0
         for fld in self.body_fields:
             shape = self._shape(fld, header)
-            n_bytes = int(np.prod(shape)) * fld.dtype.itemsize
+            count = int(np.prod(shape))
             kwargs[fld.name] = np.frombuffer(
-                raw, dtype=fld.dtype, count=int(np.prod(shape)),
-                offset=off).reshape(shape).copy()
-            off += n_bytes
+                raw, dtype=fld.dtype, count=count, offset=off).reshape(shape).copy()
+            off += count * fld.dtype.itemsize
         return batch_class(**kwargs)
 
     def read_batch_bytes(self, f):
@@ -502,9 +524,9 @@ def pack_batch(chunks, *,
         None, all aux fields are zero-mask / AUX_CE_IGNORE — T2 aux
         losses on those rows are skipped via the sentinel.
 
-    neighbours: optional list (one per chunk) of lists of (Precomputed,
-        target) — each row's neighbour records and their distance targets
-        (`collect_into_batches`); padded to n_neighbours per row.
+    neighbours: optional list (one per chunk) of `_neighbour_records`
+        blocks, or None — each row's neighbour records and their distance
+        targets; padded to n_neighbours per row.
     """
     if not chunks:
         raise ValueError('pack_batch requires at least one chunk')
@@ -618,13 +640,16 @@ def pack_batch(chunks, *,
               nb_n_wo=np.zeros((B, k), dtype=np.int8),
               nb_target=np.zeros((B, k), dtype=np.float32),
               nb_valid=np.zeros((B, k), dtype=bool))
-    for i, row in enumerate(neighbours or []):
-        for j, (pre, target) in enumerate(row[:k]):
-            nb['nb_fr_change'][i, j] = pre.fr_change
-            nb['nb_fr_wo'][i, j] = pre.fr_wo
-            nb['nb_n_wo'][i, j] = pre.n_wo
-            nb['nb_target'][i, j] = target
-            nb['nb_valid'][i, j] = True
+    for i, block in enumerate(neighbours or []):
+        if block is None:
+            continue
+        fr_change, fr_wo, n_wo, target = block
+        c = min(len(target), k)
+        nb['nb_fr_change'][i, :c] = fr_change[:c]
+        nb['nb_fr_wo'][i, :c] = fr_wo[:c]
+        nb['nb_n_wo'][i, :c] = n_wo[:c]
+        nb['nb_target'][i, :c] = target[:c]
+        nb['nb_valid'][i, :c] = True
 
     return Batch(tokens=tokens, token_lens=token_lens, valid=valid,
                  instr_lens=instr_lens,
@@ -754,21 +779,30 @@ def generate_chunks(rule, rng, *, opcode_table=None, dest_regs=None,
 
 
 def _neighbour_records(chunk, pre, neighbours, max_n_instrs, witness):
-    """A row's neighbours as (Precomputed, distance target) pairs: each
-    executed at the row's own anchor states — common random numbers, so the
-    sampling noise the row and a neighbour share cancels in the difference
-    between their anchors — and at the canonical placement alone."""
+    """A row's neighbours as (fr_change (k, P, N_FRESH), fr_wo (k, L,
+    N_FRESH), n_wo (k,), target (k,)), or None for none: each executed at
+    the row's own anchor states — common random numbers, so the sampling
+    noise the row and a neighbour share cancels in the difference between
+    their anchors — and at the canonical placement alone, with its distance
+    target from the row."""
     P = pre.fr_in.shape[0]
     own = np.zeros((N_FRESH, N_REGS), dtype=np.int32)
     own[:, 1:P + 1] = pre.fr_in.T
-    out = []
-    for g in neighbours(chunk.instructions):
-        if _has_mem_ops(g):
-            continue
-        q = precompute_chunk(g, pre.anchors, max_n_instrs, witness=witness,
-                             own_states=(own, pre.fr_weight), canonical_only=True)
-        out.append((q, pair_distance(pre, q)))
-    return out
+    groups = [g for g in neighbours(chunk.instructions) if not _has_mem_ops(g)]
+    if not groups:
+        return None
+    nat = native()
+    if nat is not None:
+        w = witness_states() if witness is None else witness
+        return nat.neighbour_records(
+            [list(g) for g in groups], own, np.ascontiguousarray(w, dtype=np.int32), max_n_instrs,
+            np.ascontiguousarray(pre.rf_pos[0]), pre.rf_pos_zero[0].copy(), pre.rf_pos_one[0].copy(),
+            np.ascontiguousarray(pre.rf_wo[0]), pre.rf_wo_zero, pre.rf_wo_one, pre.rf_wo_free,
+            int(pre.n_wo))
+    qs = [precompute_chunk(g, pre.anchors, max_n_instrs, witness=witness,
+                           own_states=(own, pre.fr_weight), canonical_only=True) for g in groups]
+    return (np.stack([q.fr_change for q in qs]), np.stack([q.fr_wo for q in qs]),
+            np.array([q.n_wo for q in qs]), np.array([pair_distance(pre, q) for q in qs]))
 
 
 def collect_into_batches(chunks_iter, *, batch_size, draw_anchors, aim=None,
@@ -840,7 +874,7 @@ def collect_into_batches(chunks_iter, *, batch_size, draw_anchors, aim=None,
         nbs = None
         if neighbours is not None and n_neighbours > 0:
             nbs = [_neighbour_records(ch, pre, neighbours, target_max_n_instrs, witness)
-                   if pre is not None else [] for ch, pre in zip(mixed, aux.precomputed)]
+                   if pre is not None else None for ch, pre in zip(mixed, aux.precomputed)]
         yield pack_batch(
             mixed,
             target_B=target_B,

@@ -87,11 +87,14 @@ def _is_cuda(device):
 
 
 class _H2DStager:
-    """Host->device copy of a step's packed batch arrays (`_pack_step_arrays`):
-    one pinned buffer, one copy. Pinned + non_blocking lets the CPU race ahead
-    to launch the compiled step, and the copy sits on the default stream
-    outside the captured graph, so it cannot collide with capture. Pinned
-    buffers are reused round-robin once their copy has completed."""
+    """Host->device copy of a step's packed batch arrays (`_pack_step_arrays`).
+    The captured step reads its inputs from one device buffer at a fixed
+    address, so a copy straight into it would wait for the previous step to
+    finish reading and the next step would wait for the copy. Instead each
+    batch crosses PCIe on a copy stream into one of two staging buffers while
+    the previous step computes, and the default stream then moves it into the
+    fixed buffer device-to-device, ordered after the previous step's reads.
+    Pinned host buffers are reused round-robin once their copy has completed."""
 
     def __init__(self, device, n_buffers=4):
         self.device = device
@@ -99,6 +102,10 @@ class _H2DStager:
         self.done = [None] * n_buffers
         self.k = 0
         self.dev = None
+        self.staging = [None, None]
+        self.freed = [None, None]       # staging buffer j's move into `dev` done
+        self.j = 0
+        self.copy_stream = torch.cuda.Stream() if _is_cuda(device) else None
 
     def __call__(self, packed, specs):
         """packed: uint8 ndarray; specs: [(offset, dtype, shape)] -> tensors."""
@@ -111,16 +118,25 @@ class _H2DStager:
                                            pin_memory=True)
             buf = self.bufs[k][:packed.size]
             np.copyto(buf.numpy(), packed)
-            # One device buffer reused every step, so the inputs sit at fixed
-            # addresses a captured CUDA graph can read. The copy is ordered on
-            # the stream after the previous step's reads of it.
             if self.dev is None or self.dev.numel() < packed.size:
-                self.dev = torch.empty(packed.size, dtype=torch.uint8,
-                                       device=self.device)
+                self.dev = torch.empty(packed.size, dtype=torch.uint8, device=self.device)
+                self.staging = [torch.empty_like(self.dev) for _ in range(2)]
+                self.freed = [None, None]
+            j, self.j = self.j, 1 - self.j
+            stage = self.staging[j][:packed.size]
+            with torch.cuda.stream(self.copy_stream):
+                if self.freed[j] is not None:
+                    self.copy_stream.wait_event(self.freed[j])
+                stage.copy_(buf, non_blocking=True)
+                arrived = torch.cuda.Event()
+                arrived.record()
+            self.done[k] = arrived
+            cur = torch.cuda.current_stream()
+            cur.wait_event(arrived)
             dev = self.dev[:packed.size]
-            dev.copy_(buf, non_blocking=True)
-            self.done[k] = torch.cuda.Event()
-            self.done[k].record()
+            dev.copy_(stage, non_blocking=True)
+            self.freed[j] = torch.cuda.Event()
+            self.freed[j].record(cur)
         else:
             dev = torch.from_numpy(packed.copy())
         return [dev[o:o + int(np.prod(shape)) * dt.itemsize]
@@ -264,7 +280,9 @@ def _vp_cost(pred, out_values_t, vp_smooth_weight):
     return (bce + vp_smooth_weight * sm).mean(1)
 
 
-_PERMS = {}
+# Built at import: torch.compile cannot trace itertools, and a call inside the
+# traced step splits it into separate graphs at every vp_loss.
+_PERMS = {k: tuple(itertools.permutations(range(k))) for k in range(5)}
 
 
 def vp_assignment(cost, valid):
@@ -276,11 +294,7 @@ def vp_assignment(cost, valid):
     always the least-cost assignment."""
     K = cost.shape[2]
     if K <= 4:
-        key = (K, cost.device)
-        if key not in _PERMS:
-            _PERMS[key] = torch.tensor(list(itertools.permutations(range(K))),
-                                       device=cost.device, dtype=torch.long)
-        perms = _PERMS[key]                                           # (nP, K)
+        perms = torch.tensor(_PERMS[K], device=cost.device, dtype=torch.long)  # (nP, K)
         picked = cost[:, perms, torch.arange(K, device=cost.device)]   # (B, nP, K)
         total = (picked * valid.unsqueeze(1)).sum(-1)                  # (B, nP)
         best = total.argmin(-1)
@@ -375,10 +389,11 @@ def max_distance_cross(za, oa, zb, ob):
                          _max_wrap_distance_t(sa - Sb, Sa - sb))
 
 
-def _inv_log_bound(za, oa, zb, ob):
+def _inv_log_bound(za, oa, zb, ob, bound=None):
     """1 / log1p(log1p(max distance)), 0 where the bound is 0 (two equal
-    constants, whose distance is 0 at every state)."""
-    m = max_distance_cross(za, oa, zb, ob).float()
+    constants, whose distance is 0 at every state). `bound` computes the
+    max distance (default `max_distance_cross`)."""
+    m = (bound or max_distance_cross)(za, oa, zb, ob).float()
     return torch.where(m > 0, 1.0 / torch.log1p(torch.log1p(m)).clamp(min=1e-12),
                        torch.zeros_like(m))
 
@@ -392,6 +407,9 @@ def _column_distance(a, b, inv):
 
 
 _column_distance_fused = torch.compile(_column_distance, dynamic=False)
+# Only the integer bound is compiled: its int64 ops are many small kernels
+# eagerly, and the float ops after it stay eager so the targets are unchanged.
+_max_distance_fused = torch.compile(max_distance_cross, dynamic=False)
 
 
 def register_distance_targets(pos, pos_zero, pos_one, wo, wo_zero, wo_one,
@@ -403,14 +421,16 @@ def register_distance_targets(pos, pos_zero, pos_one, wo, wo_zero, wo_one,
     row writes and the other leaves compared with its old value — minimised
     over every placement of the second row's inputs, symmetrised, and mapped
     to [0, 1) by tanh. Fields as `datagen.batch.Batch.rf_*`, values int32."""
-    col = _column_distance_fused if fused and pos.is_cuda else _column_distance
+    fused = fused and pos.is_cuda
+    col = _column_distance_fused if fused else _column_distance
+    bound = (lambda *a: _inv_log_bound(*a, bound=_max_distance_fused)) if fused else _inv_log_bound
     K = wo.shape[2]
     # Row a at its canonical placement against row b at every placement s.
-    inv = _inv_log_bound(pos_zero[:, None, None, 0], pos_one[:, None, None, 0],
-                         pos_zero[None], pos_one[None])                 # (B,B,S,P)
+    inv = bound(pos_zero[:, None, None, 0], pos_one[:, None, None, 0],
+                pos_zero[None], pos_one[None])                          # (B,B,S,P)
     c = (col(pos[:, None, None, 0], pos[None], inv) ** 2).sum(-1)       # (B,B,S)
-    inv = _inv_log_bound(wo_zero[:, None, None, :, None], wo_one[:, None, None, :, None],
-                         wo_zero[None, :, None, None, :], wo_one[None, :, None, None, :])
+    inv = bound(wo_zero[:, None, None, :, None], wo_one[:, None, None, :, None],
+                wo_zero[None, :, None, None, :], wo_one[None, :, None, None, :])
     D = col(wo[:, None, :1, :, None], wo[None, :, :, None, :], inv) ** 2  # (B,B,S,K,K)
     real = torch.arange(K, device=pos.device) < n_wo.unsqueeze(1)       # (B,K)
     ra, rb = real[:, None, None, :, None], real[None, :, None, None, :]

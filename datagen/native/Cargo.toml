@@ -1,0 +1,16 @@
+[package]
+name = "datagen_native"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "datagen_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.22", features = ["extension-module"] }
+numpy = "0.22"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

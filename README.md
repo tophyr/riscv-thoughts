@@ -225,7 +225,9 @@ datagen/        RVT batch format + chunk analysis: SSA, anchor
                 execution, the structural signature (signature.py),
                 canonical input roles (roles.py), behavioral binding
                 and value targets, curated equivalence classes and the
-                equivalent pairs the probes build from them (generate.py)
+                equivalent pairs the probes build from them (generate.py);
+                native/ is the per-chunk records compiled in Rust, the
+                Python as their reference
 compressor/     Equivariant Compressor (T1/T2), shared training loop
                 (train.py), binding and collapse scoring (eval.py)
 scripts/        Training and evaluation entry points

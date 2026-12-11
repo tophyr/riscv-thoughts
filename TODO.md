@@ -156,18 +156,22 @@ is resumable from 900k of its 3M schedule (`train_state.pt` in
 and never writes per-(state, output, input) tensors to memory; it equals
 the PyTorch form to summation order in FP32 and to the same TF32 rounding
 in training (`compressor/tests/test_phi_kernel.py`); the state MLP and
-weighted mean after it are fused too. A T2 step takes 20 ms at about 4 GiB
-on the GPU (was 80 ms at 22 GiB), but live it runs at 23–28 ms: odin and
-this machine together generate about 36 T2 batches/s at their best worker
-counts (96 and 24, datagen skill), not the 50/s it needs. Finding 80's T2 to 900k steps is about 6½ h, its full 3M schedule
-about 21 h. T1's GPU step is 10 ms but its generation
-sets the pace at about 16 ms (odin's 96 workers and 24 local), about 7 h for
-1.5M steps. Left, by payoff: generation, now the limit at both tiers — 87% of a T1 batch is its
-neighbours' records, one `precompute_chunk` call each, which batching
-across a row's 16 neighbours would cut. On the GPU at T2, the anchor's
-terms (Φ and its vp pass) are about 9 of the 20 ms and the rest of the step
-about 11; Φ's relational kernels pad each state's 6 outputs to 8, a quarter
-of their work.
+weighted mean after it are fused too; its tiles hold (state, output) rows
+with no padded outputs. A T2 step takes 15.4 ms at about 4 GiB on the GPU
+(was 80 ms at 22 GiB), of which Φ's kernels are 8.4 ms, and the GPU is idle
+0.35 ms of it; each batch's host-to-device copy overlaps the step before
+(`_H2DStager`). Nsight Systems traces the captured step; PyTorch's profiler
+sees no kernels under WSL2.
+Generation's per-chunk records are compiled Rust (`datagen/native`, datagen
+skill), and odin's 96 workers alone feed both tiers: T2 at its GPU floor,
+15 ms/step and about 97% busy (3M steps in about 12½ h, finding 80's 900k
+in about 4 h); T1 at 6 ms/step, about 85% busy (1.5M in about 2½ h). Odin's
+pool supplies about 170 T1 or 65 T2 batches/s, limited by odin's cores, so
+both tiers are at the edge of generation-bound; the gigabit
+link (about 121 MB/s) carries the pool at 80–100 MB/s. A faster step at
+either tier needs cheaper generation: the Python left in a batch is mostly
+the anchor-state draw and aim (`datagen/anchor_states.py`,
+`datagen/aim.py`), about a quarter of a T2 batch's generation time.
 
 **Open on this line, after that:**
 - **The shift folds.** Resume the run to its 3M steps (in finding 67 the shift

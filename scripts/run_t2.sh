@@ -45,7 +45,7 @@ ANCHOR=${ANCHOR:-1.0}
 # beside it, PORT its link): a 20 ms step needs about 50 batches/s. With
 # REMOTE_GEN= (empty) it runs locally on GEN workers instead.
 GEN=${GEN:-26}
-REMOTE_GEN=${REMOTE_GEN:-96} LOCAL_GEN=${LOCAL_GEN:-24} PORT=${PORT:-6464}
+REMOTE_GEN=${REMOTE_GEN:-96} LOCAL_GEN=${LOCAL_GEN:-0} PORT=${PORT:-6464}
 # The corpus is ONE file: opcode mix, exclude_x0_dest, and the invalidity /
 # chain / degenerate / aim / neighbours blocks all live in it, and no flag can
 # override any of them. A sweep over corpus composition is therefore a config

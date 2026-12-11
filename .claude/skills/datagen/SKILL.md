@@ -32,9 +32,26 @@ Bounding the batch count (`--count`) and measuring throughput (`-v`) are
 ## `datagen` is parallel by default — there is no single-worker mode.
 
 Generation+analysis (SSA, anchor execution, value-prediction precompute)
-is CPU-bound Python and one worker pins one core. The GPU is far faster than one
+is CPU-bound and one worker pins one core. The GPU is far faster than one
 core can supply, so a single-core generator silently starves the trainer and
 idles the GPU.
+
+**The per-chunk records are Rust** (`datagen/native`, a PyO3 module
+`datagen_native`): `precompute_chunk`'s structural analysis (reads, colours,
+canonical roles, executions) and its distance and anchor records, and a row's
+neighbours' records with their pair targets in one call
+(`_neighbour_records`). `datagen.compare.native()` uses it whenever it is
+importable; `DATAGEN_NATIVE=0` selects the Python implementation, which stays
+as its reference. The two build identical batches, every field byte for byte
+(`datagen/tests/test_native.py`, which skips when the module is not built).
+Build it into the venv after any change under `datagen/native/`, and before
+generating locally — a stale build runs silently:
+`(cd datagen/native && ../../.venv/bin/python -m maturin develop --release)`.
+`multinode_gen.sh` builds it on every launch and ships the module to odin,
+which has the same Python and glibc. Rust's `ln_1p` is libm's, and numpy's
+`log1p` can differ from libm in the last bit on an AVX-512 machine, so the
+test compares float fields to a relative 1e-6; on thor and odin every field
+matches exactly.
 
 `datagen` therefore spawns **one worker per CPU core by default** (override
 with `--gen-count N`), forked as an INTERNAL function with no CLI of its own:
@@ -77,7 +94,7 @@ prediction reads the essence, at every tier (RISCV_DESIGN, "Value prediction
 reads the essence").
 
 ```bash
-RULE="cap=$LEN" BATCH_SIZE=128 REMOTE_GEN=96 LOCAL_GEN=24 \
+RULE="cap=$LEN" BATCH_SIZE=128 REMOTE_GEN=96 LOCAL_GEN=0 \
   CONFIG=configs/instr_alu_writers_chain010_degen025_aim050_nb16.json ./multinode_gen.sh "$STEPS" \
   | python scripts/train_t2_encoder.py --t1-model runs/t1_anchor_nb16_s256_b128/encoder.pt \
     --d-out 512 --d-event 16 --op-cell-depth 4 --vp-head-depth 12 \
@@ -93,12 +110,12 @@ row that only the behaviour anchor sees, with the behavioral distance term on
 LayerNorm; a plain Linear+ReLU stack cannot evaluate a composed chunk exactly
 even from a perfect description, EXPERIMENT_LOG, "T2 faithfulness", finding
 34). The chain rate is necessary for the composed slots (finding 30). The
-cell takes 20 ms/step on the GPU and peaks at about 4 GiB; about half the
+cell takes 15 ms/step on the GPU and peaks at about 4 GiB; about half the
 step is the behaviour anchor Φ, whose relational layer is a fused Triton kernel
 (`compressor/phi_kernel.py`) that never writes its per-(state, output,
-input) pairs to memory. A batch takes about 1 s per core to generate, so the
-cell needs about 50 batches/s, more than odin's pool with local workers
-beside it supplies (live, 23–28 ms/step). Cells are
+input) pairs to memory. Odin's 96 workers alone keep it there (live, 15
+ms/step, GPU about 97% busy), with almost nothing to spare; local workers beside the trainer slow it, by
+taking the CPU its per-step host work needs (26–28 ms/step with 24). Cells are
 compared at equal rows seen: 3M steps at 128 rows is the 1M-step schedule at
 384 that earlier cells were judged at, and the learning rate and warmup are
 scaled with the batch from 3·10⁻⁴ and 10k. Value prediction still improves
@@ -167,14 +184,12 @@ core, whose Φ is 64 wide. Its vp head has three hidden layers (the trainer's
 default) of the residual-with-LayerNorm form every vp head takes, the
 smallest depth with which T1 reaches exact vp at held-out anchors, and that
 takes the 500k-step schedule at 384 rows (EXPERIMENT_LOG, "T2 faithfulness",
-finding 33), here 1.5M steps at 128. Its GPU step is 10 ms, but a batch
-generates in about 0.6 s per core, so generation sets the pace: about 16
-ms/step with 96 workers on odin and 24 local, about 7 h. Most of a batch's
-generation is its neighbours' records (`_neighbour_records`), one
-`precompute_chunk` each.
+finding 33), here 1.5M steps at 128. It runs at 6 ms/step with 96 workers on
+odin and none local, about 2½ h; the GPU is about 85% busy, because odin's
+pool (about 170 batches/s) is at the edge of what the step draws.
 
 ```bash
-RULE=single BATCH_SIZE=128 REMOTE_GEN=96 LOCAL_GEN=24 \
+RULE=single BATCH_SIZE=128 REMOTE_GEN=96 LOCAL_GEN=0 \
   CONFIG=configs/instr_alu_writers_degen025_aim050_nb16.json ./multinode_gen.sh 1500000 \
   | python scripts/train_encoder.py --d-model 128 --n-heads 4 --n-layers 2 \
     --d-out 64 --max-window 32 --vp-head-depth 3 --distance-weight 1.0 \
@@ -297,7 +312,8 @@ by cmdline).
   the signature and readers raise `Dtype mismatch`.
 - **No stream header — every batch is self-describing** (4-byte magic `RVT\x00` +
   dtype signature, then an 8-uint32 dimension header, then a uint64 length
-  and the zlib-compressed body). This is the
+  and the body: its fields' bytes concatenated, byte-shuffled as 4-byte
+  words and zstd-compressed, `RVT_FORMAT`'s docstring). This is the
   load-bearing property: **RVT streams concatenate with `cat`.**
   - Combine corpora: `cat a.rvt b.rvt > both.rvt`
   - **Second epoch = `cat corpus.rvt corpus.rvt | trainer`.** There is no built-in
@@ -456,22 +472,25 @@ by its directory name.
   `LOCAL_GEN` (default **0**): local datagen contends with a local GPU
   trainer's per-step host work, so the default offloads EVERY worker to odin;
   bump `LOCAL_GEN>0` only when writing a corpus to disk with no local trainer.
-  Odin's pool delivers ~600 batches/s on its own, ~2.3x what the len=2 T2 cell
-  consumes (`--d-out 512`, op-cell depth 4, 16 pool heads:
-  ~3.9 ms/step, ~95% GPU util; EXPERIMENT_LOG, "Rename-equivariant T1/T2",
-  Throughput). Judge saturation by GPU utilisation sampled finer than the
+  At 96 workers odin's pool supplies about 170 T1 or 65 T2 batches/s, limited
+  by its cores (load average about 85) rather than the link. Judge saturation by GPU utilisation sampled finer than the
   step-log cadence — `nvidia-smi --query-gpu=utilization.gpu --format=csv
   -lms 100` — because a stall at every log line beats against a 1 s sampler
   and reads as an occasional dip; use ms/step against the same config's figure
   as a floor check, and re-measure both whenever the cell's configuration
   changes — a figure from one configuration says nothing about another.
 
-  **A batch is about 0.8 MiB at len=1 and 2 MiB at len=2 on the wire**, 128
-  rows with 16 neighbours each at 8 anchor states, zlib-compressed. Both fit
-  the odin link (111 MB/s) at the trainers' rates. One core generates a len-2
-  batch in about 1 s and a len-1 batch in about 0.6 s (each neighbour's
-  executions and its distance target), so both tiers generate on odin with
-  local workers beside it, as `scripts/run_t2.sh` does by default. Check GPU utilisation either way, right after
+  **A batch is about 0.57 MB at len=1 and 1.28 MB at len=2 on the wire**, 128
+  rows with 16 neighbours each at 8 anchor states (7.4 and 19 MB raw). The
+  link is gigabit, a hard limit at about 121 MB/s, and the trainers' GPU
+  floors draw about 80 MB/s at T1 and 65 MB/s at T2. Bytes per batch
+  decide how fast a step the link can feed: the shuffle and zstd's 16 MiB
+  window (which lets a neighbour's record match its row's) make a batch 27%
+  (len=1) and 39% (len=2) smaller than zlib alone does. The neighbours' written-only values
+  (`nb_fr_wo`) and the rows' anchor states (`fr_in`, random and nearly
+  incompressible) are most of what is left. One core generates a len-2 batch in about 0.4 s and a len-1 batch in
+  about 0.2 s on odin, so both tiers generate there with no local workers, as
+  `scripts/run_t2.sh` does by default. Check GPU utilisation either way, right after
   launch: sustained utilisation below about 90% is a bottleneck to fix before
   the run continues, not one to note for later. A trainer pegged on CPU with
   idle generators is dispatch-bound; an idle trainer with pegged generators is
@@ -490,16 +509,10 @@ by its directory name.
   about an equal share of reads, so many local workers leave the remote pool
   backpressured and idle. Keep `LOCAL_GEN` small beside a remote pool.
 
-  **How many workers.** Generation is CPU-bound and scales with physical
-  cores, then with clock speed. On odin (64 cores, 128 threads) a T2 batch
-  stream gives about 0.47 batches/s per worker up to 32 workers at 4.0 GHz;
-  with all 64 cores busy the package drops to 3.1 GHz and each worker to 0.35
-  — the same work per cycle, so the workers are not contending for cache or
-  memory — and hyperthreads add about 6% (2.8 GHz at 128). Total: 22.5 / 24.1
-  / 23.9 batches/s at 64 / 96 / 128 workers; use 96. This machine (16 cores,
-  32 threads) gives 6.4 / 10.8 / 12.7 / 13.3 batches/s at 8 / 16 / 24 / 32
-  workers; beside a trainer, 24. Together about 36 T2 batches/s, below the
-  50/s a 20 ms step needs: the generator, not the worker count, is the limit.
+  **How many workers.** Generation scales with physical cores, then with
+  clock speed: odin (64 cores, 128 threads) runs at 4.0 GHz up to 32 busy
+  cores and drops to 3.1 GHz with all 64 busy, the same work per cycle, and
+  hyperthreads add about 6%; use 96 workers.
 
   **Adding remote workers does not raise a rate the GPU is already setting.**
   At `REMOTE_GEN=120`, odin sat at a load average of ~11 out of its 128 cores
@@ -561,14 +574,11 @@ Remote operational facts:
   cleanup is per-listener, not global) so a prior crashed run is cleaned up by
   the next. Its pipeline stderr persists to `/tmp/multinode-remote.log`
   (survives ssh teardown — read it for post-mortems).
-- **lz4 compresses the remote nc transport** (`lz4 -1 -c` before `nc` on the
-  remote, `lz4 -dc` after `nc` locally). Both ends must match. Measured **3.79×**
-  on real RVT — padded numeric arrays compress well — which takes the link off
-  the critical path: the odin↔thor link measures **111 MB/s** over this same nc
-  transport (gigabit; ignore the 10 Gb/s the WSL2 virtual adapter reports in
-  `/sys/class/net/eth0/speed`), and one trainer alone drew 64 MB/s of it
-  uncompressed. To make a byte-count-dependent failure reproduce ~5× faster
-  while diagnosing it, strip lz4 at both ends.
+- **The remote stream crosses `nc` as is**, RVT bytes already compressed
+  per batch; a stream codec on top gains nothing (lz4 measured 3%). The
+  odin↔thor link is gigabit, about 121 MB/s through this transport (ignore
+  the 10 Gb/s the WSL2 virtual adapter reports in
+  `/sys/class/net/eth0/speed`).
 - **NVML cannot enumerate GPU processes under WSL2.** `nvidia-smi
   --query-compute-apps` (and so `nvitop`) lists one or none of several live
   trainers and reports `[N/A]` for memory. Judge a run by its own log's ms/step
