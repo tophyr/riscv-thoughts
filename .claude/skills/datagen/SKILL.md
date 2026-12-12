@@ -23,6 +23,23 @@ train_encoder.py      T1 trainer (reads RVT on stdin)
 train_t2_encoder.py   T2 trainer (reads RVT on stdin, needs a frozen T1)
 ```
 
+## Terms
+
+- **thor** is the training machine (the GPU); **odin** is a second machine
+  that runs generator workers and streams their batches to thor.
+- A **worker** is one generator process; a **pool** is the set a `datagen`
+  invocation forks. To **mux** is to interleave several batch streams into
+  one.
+- A **corpus** is the training-data distribution a config file defines
+  (Configs, below), or a stored file of its batches. A **cell** is one
+  training configuration — a corpus plus the trainer's flags; an **arm** is one
+  cell of a comparison.
+- **Anchor states** are what RISCV_DESIGN calls input states: the starting
+  register values a chunk is run at for its value-prediction targets.
+  **Witness states** are the 64 shared states the distance is measured at.
+- The **writers**, **degenerate**, **chain**, **aim** and **neighbours** parts
+  of a corpus are defined under Configs.
+
 The generator and trainers are UNIX filters over the **RVT binary stream**;
 they talk only through that stream. `print()` inside the generator is redirected
 to stderr (`binary_stdout()`, `datagen/__main__.py`) so stdout stays pure data.
@@ -76,8 +93,8 @@ python -m datagen --gen-count 0`.)
 Generation flags are first-class — there is no `--` separator.
 
 Two cells are the whole catalogue: the T2 cell below ("Current T2 config") and
-the T1 cell after it ("T1 config"). Both need odin's pool beside local
-generators — front the trainer with `multinode_gen.sh` (see "Multinode /
+the T1 cell after it ("T1 config"). Both generate on odin's pool with no local
+workers — front the trainer with `multinode_gen.sh` (see "Multinode /
 remote generation"), which takes the generation flags as env vars, with the
 same `| trainer` tail. `--count N`
 emits exactly N batches, then closes stdout and reaps the whole worker pool.
@@ -87,11 +104,10 @@ hard step cap. Training runs until stdin EOF (`add_common_train_args`,
 `scripts/_common.py`). Bound the batch count with `datagen --count N`
 (`datagen` has no per-worker `-n`).
 
-**Current T2 config** (writers-only happy path). The equivariant core has no
+**Current T2 config.** The encoder has no
 settings to pass: register slots are seeded from their structural colour in
 the chunk's dataflow graph, the pool reads the written slots only, and value
-prediction reads the essence, at every tier (RISCV_DESIGN, "Value prediction
-reads the essence").
+prediction reads the essence, at every tier (RISCV_DESIGN, "Value prediction").
 
 ```bash
 RULE="cap=$LEN" BATCH_SIZE=128 REMOTE_GEN=96 LOCAL_GEN=0 \
@@ -102,9 +118,10 @@ RULE="cap=$LEN" BATCH_SIZE=128 REMOTE_GEN=96 LOCAL_GEN=0 \
     --n-steps "$STEPS" --lr 1.73e-4 --warmup-steps 30000 --out-dir "$OUT"
 ```
 
-T2 trains at `LEN=2`, `STEPS=3000000` on the chain-rate-0.10 corpus with
-degenerate operands and chunk shapes, aimed anchors, and 16 neighbours per
-row that only the behaviour anchor sees, with the behavioral distance term on
+T2 trains at `LEN=2`, `STEPS=3000000` on its training corpus (Configs,
+below: ALU instructions that write a register, one chunk in ten chained,
+degenerate operands and chunk shapes, aimed anchor states, and 16 neighbours
+per row that only the behaviour anchor sees), with the behavioral distance term on
 Φ and the behaviour anchor (EXPERIMENT_LOG, "The behaviour anchor", finding
 80), and a twelve-layer vp head (every vp head is a residual stack with
 LayerNorm; a plain Linear+ReLU stack cannot evaluate a composed chunk exactly
@@ -113,22 +130,24 @@ even from a perfect description, EXPERIMENT_LOG, "T2 faithfulness", finding
 cell takes 15 ms/step on the GPU and peaks at about 4 GiB; about half the
 step is the behaviour anchor Φ, whose relational layer is a fused Triton kernel
 (`compressor/phi_kernel.py`) that never writes its per-(state, output,
-input) pairs to memory. Odin's 96 workers alone keep it there (live, 15
-ms/step, GPU about 97% busy); the pool supplies about 75 batches/s in steady
+input) pairs to memory. Odin's 96 workers alone keep it there, with the
+GPU about 97% busy; the pool supplies about 75 batches/s in steady
 state against the 66 the step draws; local workers beside the trainer slow it, by
 taking the CPU its per-step host work needs (26–28 ms/step with 24). Cells are
 compared at equal rows seen: 3M steps at 128 rows is the 1M-step schedule at
-384 that earlier cells were judged at, and the learning rate and warmup are
+384 rows that the register-frame cells were judged at (finding 39), and the learning rate and warmup are
 scaled with the batch from 3·10⁻⁴ and 10k. Value prediction still improves
 far past that (a T2 fails about four times as many held-out triples at 1M
-steps of 384 as at 3M, findings 60 and 61). It is graded on the unmodified
+steps of 384 as at 3M; EXPERIMENT_LOG, "The register frame", findings 60
+and 61). It is graded on the unmodified
 `instr_alu_writers.json`, the population the model will actually meet.
 
 **A batch is 128 distinct chunks, each with 16 neighbours.** Every row is its
 own chunk at its own anchor draw. The encoder is exactly rename-equivariant
 and the inputs of the value-prediction head are ordered by canonical role,
 never by register number, so a register-relabelled copy of a row would
-contribute the same loss and gradient as the row itself (finding 40); the
+contribute the same loss and gradient as the row itself (EXPERIMENT_LOG,
+"The register frame", finding 40); the
 generator therefore makes none. Its neighbours — one operand of one
 instruction changed (`neighbour_edits`) — are not rows: they ship only what
 Φ reads (`nb_*`, recorded at the row's own anchor states) and a distance
@@ -144,11 +163,14 @@ the frozen lower tier, `CONFIG` for the corpus, `GEN` for the local generator
 workers), names the run
 directory after them, records the corpus, and scores the result: vp at held-out
 anchors, and the emitted binding exact per chunk. The directory ends in the
-config's name with the `instr_` prefix dropped (`…_dist1.0_alu_writers`), so
-two corpus arms of one configuration cannot collide; `TAG=<name>` additionally
-suffixes it so a re-run of an already-recorded cell does not overwrite it.
-With `REMOTE_GEN=N` it generates on odin through `multinode_gen.sh` instead
-(`LOCAL_GEN` local workers beside it, `PORT` the link). Before training it
+config's name with the `instr_` prefix dropped
+(`…_dist1.0_anchor1.0_alu_writers`), so two corpus arms of one configuration
+cannot collide; `TAG=<name>` additionally suffixes it so a re-run of an
+already-recorded cell does not overwrite it, and the script refuses to start
+a cell whose directory already holds a `t2.pt`. It generates on odin through
+`multinode_gen.sh` (`REMOTE_GEN`, default 96; `LOCAL_GEN` local workers beside
+it; `PORT` the link); with `REMOTE_GEN=` empty it runs `GEN` local workers
+instead. Before training it
 writes `code.patch` (the tree's diff against HEAD) and `code_untracked.tgz`
 into the run directory, so a run can be scored or resumed after the tree
 moves on: a scorer that loads a checkpoint into a later tree fails at load
@@ -173,12 +195,24 @@ so it is kept off the 100-step log cadence). Wait on the trainer process
 exiting, or on `run_t2.sh` logging `final:`; scoring the file as soon as it
 exists reads a partial model.
 
+**Scoring a run at a stated budget.** A run directory keeps only its latest
+`t2.pt`, and `run_t2.sh` scores only at the end. To score at a given number of
+rows seen, copy `t2.pt` and `hparams.json` aside when the log passes that step
+(or stop the run there) and run `probes/frame_scorecard.py`,
+`probes/novel_equivalences.py` and `probes/partner_chunks.py` on the copy.
+`run_t2.sh` calls a bare `python`, so activate `.venv` before it.
+
+**Resuming a run.** `--resume <run_dir>` restores the weights, optimizer,
+learning-rate schedule and step from its `train_state.pt`; `run_t2.sh` cannot
+resume, so type the pipeline by hand. Give the generator a new `GEN_SEED`, or
+the resumed run redraws the batches it has already trained on, and record the
+seed in the run directory.
+
 **T1 config.** T1 and T2 run the same core at the same settings, so the
 command below differs from the T2 cell only in its ingestion front-end and its
 hparams. Its corpus is the writers corpus with a quarter of instructions
 given a degenerate operand, half of every row's anchor states aimed where its
-output changes, and 16 Φ-only neighbours per row, with no partner pairs;
-collapse comes from the behaviour anchor (`--anchor-weight`; EXPERIMENT_LOG,
+output changes, and 16 Φ-only neighbours per row; collapse comes from the behaviour anchor (`--anchor-weight`; EXPERIMENT_LOG,
 "The behaviour anchor", findings 64 and 80). The frozen T1 is
 `runs/t1_anchor_nb16_s256_b128`; earlier T1s do not load into the current
 core, whose Φ is 64 wide. Its vp head has three hidden layers (the trainer's
@@ -219,14 +253,12 @@ there is no way to run the two tiers on different versions of it.
 
 **A checkpoint loads only into the exact module layout it was saved from.**
 `load_frozen_encoder` and `load_t2` (`scripts/_common.py`) call a strict
-`load_state_dict` with no remapping, and the core has no branch for an
-alternative slot seeding, pool channel, read pulse or vp-head form. A
-checkpoint lacking the behaviour anchor (`anchor.*`) or carrying one of another width, carrying a pointer projection (`pool_ptr`), lacking the pool's
-self-colour projection (`pool_self`), whose vp head emits one prediction
-rather than a set, or whose vp head is a plain ReLU stack rather than
-`VPHead` fails at load. A change to the core's
-parameters therefore needs a check against the frozen T1 checkpoint, not just
-the test suite (CLAUDE.md, "When making a refactor or vectorize change").
+`load_state_dict` with no remapping, and the core has one module layout, so a
+checkpoint whose parameters differ from it in any name or shape — one lacking
+the behaviour anchor (`anchor.*`) or carrying one of another width, say —
+fails at load. A change to the core's parameters therefore needs a check
+against the frozen T1 checkpoint, not just the test suite (CLAUDE.md, "A
+refactor or vectorization keeps the math").
 
 ## INVARIANTS
 
@@ -283,8 +315,8 @@ final summary.
 **A malformed batch from ANY source is fatal** (`_InputParseError`): datagen
 prints `FATAL — malformed batch from <source>: …`, reaps the whole worker pool
 (`killpg`), and exits non-zero — fail early, fail loud, never train on a
-silently-truncated corpus. A CLEAN end-of-stream (`read_bytes` → None) is not
-malformed; it just drains that source. (Normal `--count` shutdown stops reading
+silently-truncated corpus. A CLEAN end-of-stream is not
+malformed; it just drains that source (`read_batch_bytes` → None). (Normal `--count` shutdown stops reading
 at the cap, so it never trips on a truncated tail — including the multinode nc
 stream cut by the BrokenPipe cascade.)
 
@@ -314,7 +346,7 @@ by cmdline).
 - **No stream header — every batch is self-describing** (4-byte magic `RVT\x00` +
   dtype signature, then an 8-uint32 dimension header, then a uint64 length
   and the body: its fields' bytes concatenated, byte-shuffled as 4-byte
-  words and zstd-compressed, `RVT_FORMAT`'s docstring). This is the
+  words and zstd-compressed; `BinaryFormat`'s docstring). This is the
   load-bearing property: **RVT streams concatenate with `cat`.**
   - Combine corpora: `cat a.rvt b.rvt > both.rvt`
   - **Second epoch = `cat corpus.rvt corpus.rvt | trainer`.** There is no built-in
@@ -353,8 +385,9 @@ by cmdline).
   dtypes are the `BodyField(...)` list in `RVT_FORMAT`; the per-field header
   sanity bounds are its `header_bounds={...}`, enforced on every read by
   `BinaryFormat._check_header_bounds`.
-- Per-instruction segmentation is NOT preserved on the wire — relabeling/aux
-  happen at generation time while the `list[Instruction]` is still in hand.
+- Per-instruction segmentation is NOT preserved on the wire — renaming and
+  every target are computed at generation time, while the
+  `list[Instruction]` is still in hand.
 
 ## Configs (configs/*.json)
 
@@ -373,8 +406,9 @@ and delete it once nothing runs it — an unused config is a corpus nobody can
 attribute a result to.
 
 - `instr_alu_writers.json` — **the corpus every model is scored on** (the
-  held-out corpora under `runs/eval/` are drawn from it). R/I-type ALU only
-  (0.55 / 0.45) + `exclude_x0_dest: true`. No invalidity, degenerate,
+  held-out corpora under `runs/eval/` are drawn from it): ALU instructions
+  only, register-register and register-immediate (0.55 / 0.45), with
+  `exclude_x0_dest: true`. No invalidity, degenerate,
   chain or aim → a clean, all-valid, always-register-writing corpus. Every
   chunk is pure ALU, so `cap=N` and `branch+cap=N` behave identically here and
   the scripts use plain `cap=N`.
@@ -395,7 +429,8 @@ attribute a result to.
   neighbours (finding 67's training corpus). The T1 corpus's two blocks plus `chain: {rate:
   0.10}`: a uniform register draw leaves only ~4.7% of two-instruction chunks
   with the second reading the first's result, and that scarcity — not any
-  architectural limit — is what held the composed-slot value prediction down
+  architectural limit — is what held down value prediction on outputs computed
+  from the other instruction's result
   (EXPERIMENT_LOG, "T2 faithfulness", finding 30). `chain.rate` rewrites that
   fraction of chunks so each instruction reads its predecessor's result,
   leaving every opcode untouched (4.8% of `cap=2` rows composed at rate 0,
@@ -403,7 +438,7 @@ attribute a result to.
   after chaining, by one later instruction taking an earlier one's opcode,
   overwriting its register or taking a related immediate
   (`datagen.generate.degenerate_chunk`): the fold and cancellation shapes,
-  3.5% of chunks against 0.5% without it (finding 66). No partner pairs.
+  3.5% of chunks against 0.5% without it (finding 66).
 - `instr_alu_writers_degen025_aim050_nb16.json` and
   `instr_alu_writers_chain010_degen025_aim050_nb16.json` — **T1's and T2's
   training corpora** (finding 80): the two above plus `neighbours: {count:
@@ -425,10 +460,10 @@ attribute a result to.
       --seed 1000 --count 2000 --gen-count 16 > /tmp/h64_chain100_$$.rvt
   ```
 
-`exclude_x0_dest: true` narrows the **rd** pool to x1..x31 (`dest_regs` in
-`datagen/__main__.py`, consumed by `_make_instruction` in
+`exclude_x0_dest: true` narrows the destination register to x1..x31
+(`dest_regs` in `datagen/__main__.py`, consumed by `_make_instruction` in
 `datagen/generate.py`), so every generated instruction actually writes a
-register — no write-to-x0 NOPs. It does NOT touch the source pool: rs1/rs2
+register — no writes to x0. It does NOT touch the source registers: they
 still draw from x0..x31 (`_SRC_REGS`, `datagen/generate.py`), so x0-as-operand
 still occurs.
 
@@ -524,15 +559,8 @@ by its directory name.
   Env vars: `BATCH_SIZE` (384), `N_STATES` (8), `RULE` (`single`), `GEN_SEED`
   (0), `REMOTE_GEN`, `LOCAL_GEN`, `PORT`, and `CONFIG`, which is REQUIRED — the
   script exits without it, because a corpus is one named file. No env var sets
-  an augmentation rate: those are the config's. Pipe it straight to a trainer:
-  ```bash
-  RULE="cap=2" BATCH_SIZE=128 CONFIG=configs/instr_alu_writers_chain010_degen025_aim050_nb16.json \
-    ./multinode_gen.sh 3000000 \
-    | python scripts/train_t2_encoder.py --t1-model runs/t1_anchor_nb16_s256_b128/encoder.pt \
-      --d-out 512 --d-event 16 --op-cell-depth 4 --vp-head-depth 12 \
-      --n-pool-heads 16 --route binding --distance-weight 1.0 --anchor-weight 1.0 \
-      --n-steps 3000000 --lr 1.73e-4 --warmup-steps 30000 --out-dir "$OUT"
-  ```
+  an augmentation rate: those are the config's. It pipes straight to a
+  trainer, as the two canonical cells above do.
 
 ### Running two pipelines at once
 
@@ -554,15 +582,17 @@ concurrent run's scoring with `Bad magic` while its own training completes
 normally — so a `/tmp` corpus path in a probe needs `os.getpid()` in it.
 
 **Not worth doing for throughput while one trainer keeps the GPU busy:** two
-concurrent len=2 cells ran at 15.5 ms/step each against 6.0 ms for one alone,
-0.78× the aggregate, because the GPU time-slices between them. Run cells
+concurrent len=2 cells of the rename-equivariant phase's configuration ran at
+15.5 ms/step each against 6.0 ms for one alone, 0.78× the aggregate, because
+the GPU time-slices between them (EXPERIMENT_LOG, "Rename-equivariant T1/T2",
+"Throughput"). Run cells
 concurrently only when one alone leaves the GPU idle.
 
 ```bash
-PORT=6464 REMOTE_GEN=56 RULE="cap=2" CONFIG=configs/instr_alu_writers.json \
-  ./multinode_gen.sh 1000000 | python scripts/train_t2_encoder.py … &
-PORT=6465 REMOTE_GEN=56 RULE="cap=2" CONFIG=configs/instr_alu_writers.json \
-  ./multinode_gen.sh 1000000 | python scripts/train_t2_encoder.py … &
+PORT=6464 REMOTE_GEN=48 RULE="cap=2" BATCH_SIZE=128 CONFIG=configs/<corpus>.json \
+  ./multinode_gen.sh "$STEPS" | python scripts/train_t2_encoder.py … &
+PORT=6465 REMOTE_GEN=48 RULE="cap=2" BATCH_SIZE=128 CONFIG=configs/<corpus>.json \
+  ./multinode_gen.sh "$STEPS" | python scripts/train_t2_encoder.py … &
 ```
 
 Remote operational facts:
@@ -599,10 +629,8 @@ Remote operational facts:
   (`collect_into_batches`, `datagen/batch.py`). That widening is
   **unconditional** — the flag defaults to 32 and is applied even on a corpus
   with no invalid injection, so `--rule single` emits `max_tokens=32`, not 9.
-  (A 3-batch `--rule single --config configs/instr_alu_writers.json` run ships
-  `tokens (24, 32)`.)
 - T1's TokenEmbedder needs `--max-window` (trainer default 72 = 8×9; the frozen
-  T1 uses 32) to cover this. T2's equivariant core has no position table — it
+  T1 uses 32) to cover this. T2's encoder has no position table — it
   unrolls to each batch's actual instruction count, so there is no T2
   chunk-length flag.
 - `N_REGS=32`, `MAX_INPUT_SLOTS=32`, `MAX_OUTPUT_SLOTS=16`, `AUX_CE_IGNORE=-100`
@@ -629,6 +657,6 @@ Remote operational facts:
 - Loss math / what each aux head learns, and whether a clean corpus still needs a
   trainer-side validity weight — that's `compressor/train.py` + EXPERIMENT_LOG,
   not datagen. Don't assert training-loss behavior from this file.
-- Measured throughput numbers — they drift with machine/arch; measure with
-  `datagen -v` rather than quoting a remembered figure
-  (CLAUDE.md: no speculative numbers).
+- Throughput for any configuration other than the two cells above — the
+  figures here hold only for the configuration they name and drift with
+  machine and code; measure with `datagen -v` rather than quoting one.

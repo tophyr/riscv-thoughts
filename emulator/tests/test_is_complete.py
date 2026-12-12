@@ -18,8 +18,7 @@ def _to_batch(token_lists, device='cpu', pad_to=16):
 
     Pads to at least `pad_to` columns so batch_parse_tokens can
     safely index into all register/immediate positions even for
-    short (partial) sequences, matching how windows are stored in
-    the shift-reduce runtime (always padded to max_window).
+    short (partial) sequences.
     """
     lens = [len(t) for t in token_lists]
     T = max(max(lens), pad_to)
@@ -57,7 +56,6 @@ def test_itype_positive_imm_complete():
 
 
 def test_itype_negative_imm_complete():
-    """Regression: was mis-labeled as incomplete pre-fix."""
     _check([Instruction('ADDI', 5, 6, -1),
             Instruction('ANDI', 1, 2, -256),
             Instruction('ORI',  3, 4, -1)])
@@ -137,13 +135,7 @@ def test_overlong_rtype_not_complete():
 
 
 def test_neg_in_padding_not_counted():
-    """Padding beyond the reported length must not be misread as NEG.
-
-    Construct an R-type (4 tokens) but write a NEG token at position 3
-    in the underlying buffer. The length field says 4, so position 3
-    is within-range. But for R-type, neg_pos is 0 (no imm), so NEG
-    should be ignored entirely. Regression guard.
-    """
+    """An R-type has no immediate, so the NEG check must not apply to it."""
     a = encode_instruction(Instruction('ADD', 5, 6, 7))
     tok = a[:]
     tok_t, len_t = _to_batch([tok])

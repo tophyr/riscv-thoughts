@@ -3,9 +3,9 @@
 
 A run's `hparams.json` is `vars(args)` of the TRAINER, which never sees the
 generator — so a run records its model and nothing about the data that shaped
-it, and the only remaining identification is the run directory's name. This
-script is what closes that gap, and a launcher calls it before starting the
-pipeline so an interrupted run is still identified.
+it, beyond the run directory's name. This script records the data; a launcher
+calls it before starting the pipeline so an interrupted run is still
+identified.
 
 The config file's CONTENTS are copied in, not its path: a config edited after
 the run would otherwise silently rewrite what the run claims to have trained

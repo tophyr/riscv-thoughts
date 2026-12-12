@@ -32,16 +32,16 @@ from .train import (
 )
 from tokenizer import decode_instruction
 
-_MAX_INSTR_TOKENS = 9   # matches datagen.batch.MAX_INSTR_TOKENS
+_MAX_INSTR_TOKENS = 9   # tokenizer.tokenizer.MAX_INSTR_TOKENS, not exported by the package
 _COMMUTATIVE = frozenset({'ADD', 'AND', 'OR', 'XOR'})
 
 
 @torch.no_grad()
 def _chunks_to_split(chunks):
     """Build the _split_to_per_instruction tuple directly from a list of
-    chunks (each a list[Instruction]) — the controlled-eval analog of the
-    batch splitter, with token-decoded per-instruction wiring (which only
-    feeds T1; T2 routes off T1's prediction)."""
+    chunks (each a list[Instruction]), with token-decoded per-instruction
+    wiring. Under route='binding' that wiring feeds only T1; T2 routes on
+    T1's prediction."""
     rows, ci, si, in0, in1, out = [], [], [], [], [], []
     n_per_chunk = np.zeros(len(chunks), dtype=np.int32)
     for c, instrs in enumerate(chunks):
@@ -78,7 +78,7 @@ def encode_chunks_t2(t1, t2, chunks, device, *, route='binding'):
 
 
 # ===========================================================================
-# Equivariance + tag-invariance
+# Equivariance
 # ===========================================================================
 
 @torch.no_grad()
@@ -328,12 +328,9 @@ def gvn_collapse(t1, t2, *, device, route='binding', n=200, chunk_len=4,
                    exact by construction, so this must read ~0 for ANY model:
                    it is an architecture assertion, not a quality signal.
       behavioral — chunk vs a commutative-operand-swap variant (a+b==b+a),
-                   reported SPLIT by whether the swap actually preserved the
-                   chunk's function. Collapsing the equivalent ones is TRAINED
-                   value-numbering, not architecture; the non-equivalent ones
-                   SHOULD be far apart. The mixed mean is not interpretable —
-                   the ~2% non-equivalent pairs sit at the `distinct` scale and
-                   dominate it.
+                   always equivalent. Collapsing these is TRAINED
+                   value-numbering, not architecture: the encoder is told
+                   nothing of commutativity.
       distinct   — two unrelated chunks confirmed behaviorally different.
 
     Returns mean (and the ratio) of normalized-essence L2 distance per type.

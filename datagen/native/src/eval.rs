@@ -3,12 +3,6 @@
 //! Layout: one flat `Vec<i32>` of size `n_nodes * n_states`. Per-state values
 //! are contiguous, so the inner loop is a tight stride-1 walk. Bool comparator
 //! results are stored as 0/1 i32 — SELECT_PC then just tests `cond != 0`.
-//!
-//! The buffer is held in a caller-owned `EvalScratch` so callers that evaluate
-//! many SSA graphs (e.g. tiled bijection enumeration in `distance::directional`)
-//! can reuse the allocation across calls. uProf showed `clear_page_erms` and
-//! `do_user_addr_fault` stealing ~14% of profile time before the pool — those
-//! were almost entirely fresh-page faults from per-call eval allocation.
 
 use crate::error::DatagenError;
 use crate::ssa::{SSAGraph, PC_REG, MEM_REG};
@@ -16,8 +10,7 @@ use crate::opcode::SsaOp;
 
 const SHIFT_MASK: i32 = 0x1f;
 
-/// Reusable scratch storage for `eval_ssa_into`. One instance per evaluator
-/// call site; resize on demand, hold across calls so allocations amortize.
+/// Storage for `eval_ssa_into`, grown on demand; reusable across calls.
 #[derive(Default)]
 pub struct EvalScratch {
     /// Per-node values, sized `n_nodes * n_states` per call. Contents
@@ -32,7 +25,6 @@ pub struct EvalScratch {
 impl EvalScratch {
     pub fn new() -> Self { Self::default() }
 
-    /// Ensure capacity for the upcoming call.
     fn prepare(&mut self, n_nodes: usize, n_states: usize) {
         let need_values = n_nodes * n_states;
         if self.values.len() < need_values {
@@ -48,9 +40,6 @@ impl EvalScratch {
     }
 }
 
-/// Owned-output convenience: allocates a fresh `EvalScratch` and runs eval.
-/// Callers in tight loops (distance) should use `eval_ssa_into` with a
-/// reused `EvalScratch` instead.
 pub struct EvalResult {
     pub out_regs: Vec<i32>,
     pub out_pcs: Vec<i64>,

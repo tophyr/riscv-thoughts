@@ -101,7 +101,7 @@ pub enum SsaOp {
     ConstZero,
     Lui,        // payload: i32 imm (raw, before <<12)
 
-    // ALU R/I ops (commutative variants tagged by COMMUTATIVE_OPS).
+    // ALU R/I ops.
     Add, Sub, Xor, Or, And,
     Sll, Srl, Sra,
     Slt, Sltu,

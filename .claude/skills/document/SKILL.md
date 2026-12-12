@@ -10,6 +10,16 @@ project.** Not a reader who followed the session, not the person who asked for
 the work, not a future you with context. If a sentence only parses for someone
 who watched the work happen, it is broken — even if every fact in it is true.
 
+**Who the reader is.** Someone who knows what an LLM is and has heard of an
+attention mechanism, but does not necessarily know how one works. General ML
+vocabulary at that level needs no introduction; every term specific to this
+project, and anything more specialised, does. A document may use a term only
+if it, or a document earlier in README's reading order, has introduced it —
+in plain words, at its first use — and README introduces very little, since
+it says only what the project is. Keep each document at its own level of
+detail: README is what the project is, not how its mechanisms work or how far
+they have got.
+
 Narrative and context-dependent writing is the default failure mode here, and it
 has had to be corrected repeatedly. **Intent is not enough.** What works is a
 deliberate, methodical audit against named categories, run as a separate pass
@@ -40,10 +50,10 @@ In this project:
 
 | document | holds | does not hold |
 |---|---|---|
-| `README.md` | the map, the reading order, architectural intent | measurements, flag-level detail |
+| `README.md` | what the project is, the map, the reading order | status, measurements, how mechanisms work, flag-level detail |
 | `WHAT_IS_A_THOUGHT.md` | the theory being tested | anything RISC-V-specific |
 | `RISCV_DESIGN.md` | the architecture and the **durable rationale** for its shape | run results, roadmap |
-| `EXPERIMENT_LOG/` | findings, the evidence for them, and dead ends | forward plans |
+| `EXPERIMENT_LOG/` | the historical record: what was tried and measured, and what was concluded, in order | forward plans |
 | `METRICS.md` | what a measurement means and certifies, its noise floor, the scope conditions on a number from it | measured values |
 | `TODO.md` | the mission, the milestones, the open tasks and the decisions they need | history, evidence, metric semantics, how to run anything |
 | `probes/README.md` | which diagnostic answers which question | how to read one's output (that is its docstring) |
@@ -63,6 +73,15 @@ only one leaves the other asserting something false.
 
 ## 3. Write it as the truth, not as a change
 
+**Every document except the experiment log.** The experiment log is the
+project's historical narrative: what was tried, what it measured and what was
+concluded, phase by phase and finding by finding. A new result is a new
+finding, and a later finding that changes an earlier conclusion says so; an
+earlier entry is not rewritten to match. Edit a past entry only to correct a
+self-inconsistency — a reference that does not resolve, or a statement that
+contradicts the log's own record of what was measured. Everything below in
+this section applies to every other document.
+
 Rewrite the stale claim so it is true. **Never append a correction beside it**,
 and never narrate that a claim moved — no "used to be X, now Y", "has now been
 run", "the required comparison is DONE", "X was a correction, not original
@@ -72,12 +91,6 @@ surprise". A reader who never held the old belief has nothing to correct.
 The test: delete every sentence that only exists because someone once believed
 something else. If the document still says what is true, those sentences were
 narrative.
-
-**Numbered findings lists invite appending, and appending is how narrative gets
-in even when each entry reads as status.** When a new result changes an old
-finding, REWRITE the old finding. Watch for a file where entry 12 and entry 17
-contradict each other and the reader must replay the sequence to work out which
-one holds.
 
 Two things that look like history but are not, and should stay:
 
@@ -143,7 +156,7 @@ document's own header, and the routing table above, and honor them.
 ### E. Narrative markers
 
 ```bash
-grep -nE "used to |turned out|it was believed|we (thought|missed|had)|the attempt|previously|no longer|not a regression|retract|cautionary|the surprise|now (correctly|properly)" *.md EXPERIMENT_LOG/*.md
+grep -nE "used to |turned out|it was believed|we (thought|missed|had)|the attempt|previously|no longer|not a regression|retract|cautionary|the surprise|now (correctly|properly)" *.md   # not EXPERIMENT_LOG/: a historical record narrates by design
 ```
 
 Every hit is a candidate, not a defect — judge each. Operational history and
@@ -178,8 +191,11 @@ depends on. If a change would invalidate it, say which change.
 
 ## 5. Code comments
 
-Same standard, tighter budget. **1–2 lines, the WHY only.** No debugging
-journey, no symptom chain, no which-run-hit-it, no record that the code used to
+Code is its own reader context: a comment may use only what the code and
+its docstrings introduce. Comment only what a competent reader needs to know
+and would not infer from the code itself — a non-obvious why, a hazard, a
+constraint imposed from elsewhere — in **1–2 lines**. Never narrate what the
+code plainly does. No debugging journey, no symptom chain, no which-run-hit-it, no record that the code used to
 be different. If it will not compress to two lines, it belongs in the commit
 message — or, if it is a result rather than a reason, in `EXPERIMENT_LOG/`.
 
@@ -218,7 +234,8 @@ Hard cap **250 words**. Evidence and tables go in `EXPERIMENT_LOG/` or
 
 A pass will surface claims you cannot immediately support. Do not smooth the
 prose around them. Read the code, or measure — the same standard as any other
-assertion (`CLAUDE.md`, Verification Protocol). A documentation pass is a common
+assertion about the code: cite `path:line` or a symbol, or say it is
+unverified. A documentation pass is a common
 way to discover that something in the repo is wrong.
 
 ## 8. Finish

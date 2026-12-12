@@ -206,8 +206,9 @@ def test_a_sharing_change_that_keeps_the_signature_is_a_rename():
 
 def test_the_commutative_role_rule_is_load_bearing():
     """Colouring with every role ordered separates a swap whenever the swapped
-    registers are read elsewhere; the encoder therefore needs the lower tier
-    to say which operations are symmetric."""
+    registers are read elsewhere, so without `COMMUTATIVE` the signature would
+    call such swaps different functions. The encoder orders every role, so
+    this is where its colouring and the oracle's differ by design."""
     separated = 0
     for base, v in pairs(comm_swap, 2, seed=30):
         assert signature(base) == signature(v)

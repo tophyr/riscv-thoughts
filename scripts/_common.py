@@ -1,4 +1,4 @@
-"""Shared support for the model-running CLIs (train_* and eval_*).
+"""Shared support for the model-running CLIs (train_*.py and eval.py).
 
 The compute-side counterpart to the RVT wire layer (datagen.batch's
 BinaryFormat): device selection, the common training arg spine, run-dir IO,
@@ -69,7 +69,7 @@ def open_run_dir(args, model_name, *, suffix=''):
 
 
 # ---------------------------------------------------------------------------
-# Model loading — same pattern across train_*, eval suites, etc.
+# Model loading
 # ---------------------------------------------------------------------------
 
 
@@ -78,8 +78,8 @@ def load_frozen_encoder(model_path, device):
     companion hparams.json (next to model_path), load the checkpoint, eval(),
     freeze.
 
-    model_path: path to encoder.pt; its sibling hparams.json supplies the arch
-                (d_model, n_heads, n_layers, d_out, max_window, d_event).
+    model_path: path to encoder.pt; its sibling hparams.json supplies the
+                architecture.
     """
     hp = json.loads((Path(model_path).parent / 'hparams.json').read_text())
     encoder = T1Compressor(

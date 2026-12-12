@@ -1,18 +1,14 @@
-"""SSA analysis + canonical-baseline execution over RV32I chunks.
+"""SSA analysis and execution of RV32I chunks, and the per-chunk record
+training consumes (`Precomputed`, built by `precompute_chunk`): structural
+labels decided at fixed witness states, the value-prediction targets executed
+at the row's anchor states, and the behavioral distance's and behaviour
+anchor's register-file fields. Also the anchor, witness and bound state draws.
 
-Owns the Precomputed schema — structural labels decided at fixed witness
-states, and the canonical out_regs executed at a chunk's anchor states — that
-training consumes (`precompute_chunk`), and the anchor-state draws.
-
-Shared infrastructure:
-  - SSA construction (to_ssa) — converts an instruction list into a
-    dataflow DAG with INPUT leaves for live-in registers, anchored
-    leaves for PC and memory state, and op nodes for each instruction.
-  - DCE (live_nodes) — backward reachability from outputs.
-  - SSA-numpy evaluator (_eval_ssa_numpy) — evaluates an SSA graph on
-    N anchor states using vectorized numpy ops. ~10× faster than per-
-    state Python emulator dispatch and bit-equal for chunker-respecting
-    chunks.
+`to_ssa` builds the dataflow DAG (INPUT leaves for live-in registers, anchored
+leaves for PC and memory, an op node per instruction); `live_nodes` prunes it
+backwards from the outputs; `_eval_ssa_numpy` evaluates it vectorized over
+states. `native()` selects the Rust implementation of the same records when it
+is built.
 
 V1 scope: ALU R/I-type, LUI, AUIPC, B-type, JAL, JALR. Memory ops
 (LOAD/STORE) raise NotImplementedError.
@@ -87,11 +83,10 @@ _SHIFT_MASK = np.int32(0x1f)
 
 N_REGS = 32
 
-# Canonical anchor-position list for register input sourcing during SSA
-# evaluation. A chunk's behavioral inputs (in syntactic first-read order) are
-# sourced from these positions instead of from the row's actual register
-# positions, so out_regs does not leak register names — the
-# rename-invariant canonical baseline. Position 0 stays reserved for x0.
+# The draw positions a chunk's behavioral inputs (first-read order) take their
+# values from: input i reads position i+1, where the draw's copies sit
+# (`_canonical_state`), so a rename moves values with their registers.
+# Position 0 stays reserved for x0.
 _CANON_POSITIONS = list(range(1, N_REGS))
 
 # Per-row aux target shapes. T2's slot-positional CE heads supervise
@@ -105,9 +100,7 @@ AUX_CE_IGNORE = -100
 
 
 class UnsupportedOpError(ValueError):
-    """Raised when a chunk contains an instruction the SSA layer
-    doesn't support. With full RV32I coverage this should be
-    unreachable in practice — kept as a defensive guard."""
+    """A chunk holds an instruction the SSA layer does not support."""
 
 
 # ---------------------------------------------------------------------------
@@ -427,8 +420,8 @@ _BOUND = []
 FRESH_COL = N_REGS - 1
 
 # The states the behaviour anchor's record is taken at, drawn fresh for every
-# row. Φ's sampling noise falls as one over the square root of this count (at
-# T2: 0.12 per draw at 64 states, 0.06 at 256).
+# row. Φ's sampling noise falls as one over the square root of this count
+# (EXPERIMENT_LOG phase 17, findings 78 and 80).
 N_FRESH = 256
 
 # Placements are enumerated over at most this many positions (two-instruction
@@ -496,16 +489,12 @@ def _canonical_state(anchor_states, inputs, canon_positions):
 
 
 def _eval_ssa_numpy(ssa, chunk_len, anchor_states, live=None):
-    """Evaluate an SSA graph on N input states using numpy ops.
+    """Evaluate an SSA graph on N input states, one numpy op per node.
+    Returns (out_regs (N, 32), out_pcs (N,)).
 
-    Walks node ids in order (topologically valid by construction).
-    Each node produces an (N,) int32 or bool array; one numpy op
-    per node, vectorized across all N states.
-
-    For chunker-respecting chunks (only the last instruction may be
-    control flow), bit-equal to the Python emulator. For chunks with
-    intra-chunk control flow the semantics differ (SSA evaluates every
-    node regardless of runtime PC dispatch).
+    Bit-equal to the emulator when only the last instruction is control
+    flow; with control flow inside the chunk the semantics differ, since
+    every node is evaluated whatever the runtime PC.
     """
     n_states = anchor_states.shape[0]
     values = {}
@@ -535,10 +524,7 @@ def _eval_ssa_numpy(ssa, chunk_len, anchor_states, live=None):
 
         elif op in ('ADD', 'ADDI'):
             a, b = node.operands
-            # uint32 modular arithmetic: bit-identical to RV32 ADD's
-            # two's-complement wrap, but the int64 round-trip's
-            # bandwidth and cast cost is gone. .view() is a free
-            # bit-reinterpret (no copy).
+            # uint32 views wrap exactly as RV32 ADD does, with no copy.
             values[nid] = (values[a].view(np.uint32)
                            + values[b].view(np.uint32)).view(np.int32)
         elif op == 'SUB':
@@ -716,9 +702,10 @@ def instruction_reads(instr):
 def _input_order(chunk):
     """The chunk's inputs in first-read order: every read relevant at its own
     instruction of a register not yet written, whether or not that instruction's
-    result survives. That is the order T2's read ranks number them in, given
-    T1's emitted wiring; a dead instruction's reads are shown to the encoder, so
-    the target must count them. Whether dead code is equivalent to its absence
+    result survives. That is the order the encoder's first-read timestamps
+    (`RegisterStateMachine`, `read_time`) number them in, from T1's emitted
+    wiring; a dead instruction's reads are shown to the encoder, so the target
+    must count them. Whether dead code is equivalent to its absence
     is for the essence to learn, not for the targets to impose."""
     order, written = [], set()
     for instr in chunk:
@@ -744,10 +731,6 @@ class Precomputed:
     reg_outs: list               # written regular output regs
     anchors: np.ndarray          # (n_states, 32) the register files executed from
     out_regs: np.ndarray         # (n_states, 32) the register files after execution
-    # Per output slot (aligned with out_slot_regs), the external input
-    # registers that output depends on, in the canonical role order the
-    # evaluator gathers their values in (`datagen.roles`, ties by colour).
-    out_inputs: np.ndarray       # (MAX_OUTPUT_SLOTS, MAX_INPUT_SLOTS) int8
     # The chunk's register file after it, at each witness state, for the
     # behavioral distance (RISCV_DESIGN, "Collapse"). Under placement s
     # (`placements`) canonical input i takes position perm_s[i], the state's
@@ -828,7 +811,7 @@ def precompute_chunk(chunk, anchor_states, max_len=None, anchor_rng=None,
         a = nat.Analysis(list(chunk))
         inputs, pc_explicit = a.inputs, a.pc_explicit
         actual_reg_outs, behavioral_inputs = a.reg_outs, a.behavioral_inputs
-        outs, deps, colour, roles = a.outs, a.deps, a.colours, a.roles
+        outs, roles = a.outs, a.roles
         execute = lambda regs: a.execute(np.ascontiguousarray(regs, dtype=np.int32))
     else:
         ssa = to_ssa(chunk)
@@ -848,17 +831,12 @@ def precompute_chunk(chunk, anchor_states, max_len=None, anchor_rng=None,
         roles = (canonical_inputs(sorted({x for r in outs for x in deps[r]}), execute, outs,
                                   lambda r: (colour.get(r, ''), r))
                  if outs else [])
-    rank = lambda r: (colour.get(r, ''), r)
 
     # The structured draw lands on the chunk's actual inputs; execution is on
     # that register file as it is, so the targets are raw register values.
     state = _canonical_state(anchor_states, behavioral_inputs, _CANON_POSITIONS)
     out_regs = execute(state)
 
-    out_inputs = np.full((MAX_OUTPUT_SLOTS, MAX_INPUT_SLOTS), AUX_CE_IGNORE,
-                         dtype=np.int8)
-
-    # Aux targets: live-in/out masks + per-slot register IDs.
     live_in_mask = np.zeros(N_REGS, dtype=bool)
     for r in behavioral_inputs:
         live_in_mask[r] = True
@@ -873,16 +851,9 @@ def precompute_chunk(chunk, anchor_states, max_len=None, anchor_rng=None,
     out_slot_regs = np.full(MAX_OUTPUT_SLOTS, AUX_CE_IGNORE, dtype=np.int8)
     n_states, K = state.shape[0], len(chunk)
     out_values = np.zeros((n_states, K), dtype=np.int32)
-    # Each output's inputs in canonical role order, the evaluator's positions;
-    # an input the fingerprints show no effect of follows, by colour.
-    position = {r: p for p, r in enumerate(roles)}
     for i, r in enumerate(outs):
         out_slot_regs[i] = r
         out_values[:, i] = out_regs[:, r]
-        ordered = sorted(deps[r], key=lambda x: (x not in position,
-                                                 position.get(x, 0), rank(x)))
-        for j, src in enumerate(ordered[:MAX_INPUT_SLOTS]):
-            out_inputs[i, j] = src
     w = witness_states() if witness is None else witness
     L = max_len or len(chunk)
     if own_states is not None:
@@ -907,7 +878,6 @@ def precompute_chunk(chunk, anchor_states, max_len=None, anchor_rng=None,
         reg_outs=actual_reg_outs,
         anchors=state,
         out_regs=out_regs,
-        out_inputs=out_inputs,
         **rf,
         out_values=out_values,
         in_roles=list(roles),

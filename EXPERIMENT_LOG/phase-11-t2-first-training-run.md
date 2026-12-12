@@ -133,8 +133,7 @@ the within-pair directional distance `‖T2_dir[a] − T2_dir[b]‖`.
 Reordering independent instructions preserves behavior only with register
 identity attached. Without it, the reorder permutes the first-read input order
 and the write order, so the two chunks are different ordered I/O functions and a
-nonzero distance is correct (RISCV_DESIGN.md, "GVN: the invariant essence is the
-value-number").
+nonzero distance is correct (RISCV_DESIGN.md, "Value numbering (GVN)").
 
 **Result: T2 is nearly blind to source-register operand changes within a fixed
 chunk shape.** The control pair differs in exactly one source register of one

@@ -1,6 +1,6 @@
 #!/bin/bash
-# Train ONE T2 cell and score it. Every knob is an env var with the adopted
-# config as its default, so a cell is named by what it changes:
+# Train ONE T2 cell and score it. Every knob is an env var with a default, so a
+# cell is named by what it changes:
 #
 #   LEN=2 GEN_SEED=7 TAG=s7 bash scripts/run_t2.sh
 #   CONFIG=configs/instr_alu_writers.json bash scripts/run_t2.sh
@@ -26,14 +26,14 @@ T1=${T1:-runs/t1_anchor_nb16_s256_b128/encoder.pt}
 # VP = vp-head hidden layers (residual blocks with LayerNorm). The head must
 # EVALUATE the chunk's function at the anchor points, so its capacity is a
 # confound in every vp number (METRICS.md). Cells are compared at equal rows
-# seen (steps × BATCH): STEPS=3000000 at BATCH=128 is the 1M-step schedule at
-# 384 rows that earlier cells were judged at (EXPERIMENT_LOG, finding 39).
+# seen (steps × BATCH): STEPS=3000000 at BATCH=128 sees the rows of 1M steps at
+# 384 rows per batch (EXPERIMENT_LOG, finding 80).
 LEN=${LEN:-2} DOUT=${DOUT:-512} STEPS=${STEPS:-3000000} OC=${OC:-4} VP=${VP:-12}
 NPOOL=${NPOOL:-16}
 # Real rows per batch, and the learning rate and warmup scaled with it from
 # 3e-4 and 10k steps at 384 rows. Each row brings its Φ-only neighbours (the
 # config's `neighbours` block), whose memory sets the batch size: 128 fits a
-# 24 GiB card (EXPERIMENT_LOG, "The behaviour anchor", finding 80).
+# 24 GiB card.
 BATCH=${BATCH:-128} LR=${LR:-1.73e-4} WARMUP=${WARMUP:-30000}
 # Weight of the behavioral distance term (0 = off). With the anchor on it
 # grades Φ; with it off, the essence.
@@ -42,7 +42,7 @@ DIST=${DIST:-1.0}
 # function of the chunk's behaviour at its own anchor states.
 ANCHOR=${ANCHOR:-1.0}
 # Generation runs on odin's pool (REMOTE_GEN workers, LOCAL_GEN local ones
-# beside it, PORT its link): a 20 ms step needs about 50 batches/s. With
+# beside it, PORT its link): a 15 ms step needs about 66 batches/s. With
 # REMOTE_GEN= (empty) it runs locally on GEN workers instead.
 GEN=${GEN:-26}
 REMOTE_GEN=${REMOTE_GEN:-96} LOCAL_GEN=${LOCAL_GEN:-0} PORT=${PORT:-6464}
@@ -56,13 +56,10 @@ CONFIG=${CONFIG:-configs/instr_alu_writers_chain010_degen025_aim050_nb16.json}
 # the SAME corpus and measures initialization variance only, so a replicate
 # needs GEN_SEED (METRICS.md, null interventions).
 GEN_SEED=${GEN_SEED:-0}
-# Distinguishes a re-run of an already-recorded cell (the run dir is otherwise a
-# pure function of the knobs, so it would silently overwrite it).
+# Names a re-run of an already-recorded cell.
 TAG=${TAG:-}
 CORPUS_SLUG=$(basename "$CONFIG" .json); CORPUS_SLUG=${CORPUS_SLUG#instr_}
 
-# Generation: local workers, or with REMOTE_GEN set, odin's pool through
-# multinode_gen.sh (LOCAL_GEN local workers beside it).
 generate() {
   if [ -n "$REMOTE_GEN" ]; then
     RULE="cap=$LEN" CONFIG="$CONFIG" GEN_SEED="$GEN_SEED" PORT="$PORT" BATCH_SIZE="$BATCH" \
@@ -117,8 +114,8 @@ cell() {
     | grep -vE "Warning|readline|history" | sed 's/^/   /'
   # The criterion is exact 32-bit match of the per-slot evaluator at held-out
   # anchors, with the binding and the collapse classes the structural
-  # signature defines; per-bit flatters a broken subset (96% per-bit has been
-  # 74% exact).
+  # signature defines; per-bit accuracy stays high while a subset of values is
+  # wrong.
   echo "   --- frame scorecard: vp per written slot, binding, collapse ---"
   python probes/frame_scorecard.py "runs/$OUT" "$T1" "$EVAL" 100 2000 2>&1 \
     | grep -vE "Warning|readline|history" | sed 's/^/   /'

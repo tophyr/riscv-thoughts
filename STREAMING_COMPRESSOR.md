@@ -22,13 +22,14 @@ the token stream by hand is the wrong end state for two reasons:
 
 2. **Single instructions are just short sequences.** A unified model
    that handles variable-length token streams — from 4 tokens (one
-   R-type instruction) to hundreds (a basic block or function) — is
+   register-register instruction) to hundreds (a straight run of instructions
+   with no branch in or out, or a whole function) — is
    simpler and more general than a two-model hierarchy with a manual
    splitting step between them.
 
 The streaming segmenter sits in front of the encoder: it processes token
 streams of arbitrary length and emits a window boundary when it judges it has
-accumulated a coherent unit, handing that window to the (equivariant) encoder.
+accumulated a coherent unit, handing that window to the encoder.
 Boundary discovery — not the encoder math — is what this layer adds.
 
 ---
@@ -56,8 +57,8 @@ information?"
 
 The three gates fire independently each iteration. The window
 encoder (bidirectional transformer) runs every iteration, producing
-a T1 candidate that all gates read from. A GRU processes the T1
-candidate sequence to provide temporal context.
+a T1 candidate that all gates read from. A GRU (a small recurrent network)
+processes the T1 candidate sequence to provide temporal context.
 
 Tokens arrive strictly in order. The accept gate cannot skip tokens.
 The window is always a contiguous span. If the accept gate rejects
@@ -106,9 +107,12 @@ while input or window:
 | no | no | yes | clean stale context before continuing |
 | yes | yes | yes | shift, reduce, clean (full cycle) |
 
-**Gate training:** Bernoulli sampling + REINFORCE with per-iteration
-advantage from decoder reconstruction quality. Gumbel-sigmoid does
-not work (zero gradient through Python control flow).
+**Gate training:** each gate's decision is sampled, and the gates are trained
+by REINFORCE (a policy-gradient method: decisions followed by a better outcome
+are made more likely), the outcome being how well the decoder reconstructs the
+window at each iteration. A differentiable relaxation of the decisions
+(Gumbel-sigmoid) does not work: the decisions steer Python control flow, which
+passes no gradient.
 
 **Emission granularity at T1 is one emission per instruction** in the
 prototypes trained (EXPERIMENT_LOG, "Streaming compressor with decoder" and
@@ -147,7 +151,8 @@ inside a thought transform 32 finite-width registers, which has a
 finite (if large) state space. Allowing memory ops mid-thought
 would force T2 to compress unbounded data state through internal
 loads/stores, which is incoherent. Termination at control-flow
-changes is the standard basic-block boundary.
+changes is the standard boundary of a *basic block*, a run of instructions
+with no branch into or out of it.
 
 Examples:
 - `[ADD, SUB, SLT, JAL]` — one T2 thought (3 ALU + jump terminator).
@@ -252,8 +257,8 @@ solved part of it.
 
 ## RISC-V Advantages Over Natural Language
 
-Several open questions from the HATA streaming thinker design are
-easier in RISC-V:
+Several open questions from HATA's streaming design (TRANSFERABLE_LESSONS.md)
+are easier in RISC-V:
 
 **Emission gate training signal.** In natural language, "when to emit"
 is subjective — where does one thought end and another begin? In
@@ -294,12 +299,12 @@ pre-chunked batches; that input path is unbuilt.
 ## Training
 
 The encoder is trained by the shared loss set (RISCV_DESIGN.md, "Training") —
-magnitude-as-validity, the binding losses, value prediction from the essence and
-a behavioral distance term that collapses equivalents. The piece this layer adds
-is **gate training**: discrete accept/emit/evict decisions break the gradient chain
-(Gumbel-sigmoid through Python control flow gives zero gradient), so gates are
-trained by Bernoulli sampling + REINFORCE with a per-iteration reward from how
-emittable / decodable the window is.
+magnitude-as-validity, the binding losses, value prediction from the essence, and
+a behavioral distance term and a behaviour anchor that collapse equivalents. The piece this layer adds
+is **gate training**: discrete accept/emit/evict decisions break the gradient
+chain, so gates are trained by sampling their decisions and applying
+REINFORCE, with a per-iteration reward from how emittable and decodable the
+window is.
 
 No gate-training code exists, and gates, encoder and decoder have never been
 trained jointly. Gates supervised against a *frozen* encoder and decoder
@@ -314,7 +319,7 @@ that contains invalid windows.
 
 ## Relationship to LZ77
 
-The streaming thinker is analogous to LZ77 (the basis of gzip, zstd):
+The streaming compressor is analogous to LZ77 (the basis of gzip, zstd):
 
 | LZ77 | Streaming Compressor |
 |---|---|
@@ -340,7 +345,7 @@ match found." That criterion must be learned.
 
 2. **Feedback mechanism.** Cross-attention from T2 state is the
    planned approach. Alternatives (additive conditioning, gating
-   modulation) exist. Empirical when T2 is built.
+   modulation) exist. Empirical once a feedback path is built.
 
 3. **Output space per level.** The built tiers are sized to information
     content — T1 at d_out=64, T2 at d_out=512 — and live in the unit ball,

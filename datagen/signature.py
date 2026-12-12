@@ -3,10 +3,10 @@ down without register names and without the order its instructions happen to
 be listed in.
 
 Two chunks are equivalent when their externally visible register inputs and
-outputs are identical; the essence must then be the same point. The first-read
-canonical frame numbers inputs by textual order and so separates reordered,
-renumbered and dead-code-bearing equivalents (RISCV_DESIGN, "GVN"). This
-module is the frame that replaces it, in oracle form:
+outputs are identical; the essence must then be the same point. A frame that
+numbers inputs by textual order separates reordered, renumbered and
+dead-code-bearing equivalents (RISCV_DESIGN, "Value numbering (GVN)"); this module is, in oracle
+form, a frame that does not:
 
   - the chunk is a dataflow graph: leaves (registers read before written),
     operation nodes, edges by operand role to the most recent writer; an
@@ -25,10 +25,7 @@ colouring as its leaf seed from the wiring the lower tier emits
 (`RegisterStateMachine._prepass`), with every role ordered — it is told
 nothing about which operations commute, so a commutative swap is the
 op-cell's to learn. `COMMUTATIVE` below serves the signature only: it LABELS a
-swap as equivalent. `output_inputs` orders an output's inputs by the
-encoder's colouring, every role ordered, so the evaluator is handed each input
-at a position the encoder's own colours determine and a rename never moves it.
-Opcodes reach the encoder only as content, so they belong in the
+swap as equivalent. Opcodes reach the encoder only as content, so they belong in the
 description (the op-cell's result), not in the seed. `test_signature.py` holds
 the agreement with the emulator.
 
@@ -51,9 +48,10 @@ COMMUTATIVE = frozenset({'ADD', 'AND', 'OR', 'XOR'})
 LEAF = 'L'
 
 # WL refinement rounds. A node's colour after r rounds reflects the graph up
-# to r edges away, so this must cover the deepest chunk the rules can build
-# (`length_cap` ≤ 8 in every config); it is fixed rather than per-chunk so that
-# identical live graphs in chunks of different lengths colour identically.
+# to r edges away, so this must cover the deepest chunk a rule builds (length
+# caps up to 8); fixed rather than per-chunk so identical live graphs in chunks
+# of different lengths colour identically. datagen/native/src/colour.rs
+# repeats the value and must agree.
 WL_ROUNDS = 8
 
 
@@ -222,16 +220,15 @@ def leaf_colours(chunk):
 
 def output_inputs(chunk):
     """Per output register, the external input registers its value depends
-    on, in canonical order: by leaf colour with every role ordered — the
-    encoder's colouring — then by register number.
+    on, ordered by leaf colour with every role ordered — the encoder's
+    colouring — then by register number. `precompute_chunk` reorders them by
+    canonical role (`datagen.roles`) and keeps the colour as the tie-break.
 
-    This is the order an evaluator gathers an output's input values in. With
-    the commutative roles merged, the two operands of an `ADD` would tie and
-    the register number would decide their positions, so a rename would
-    reorder what the evaluator is handed. Ordered roles leave no tie between
-    the inputs of one output at two instructions. A tie between leaves feeding
-    different operations becomes possible from three instructions, since the
-    colouring sees no opcode, and there the register number decides again."""
+    With the commutative roles merged, the two operands of an `ADD` would tie
+    and the register number would order them, so a rename would move them.
+    Leaves feeding different operations can still tie from three instructions
+    on, since the colouring sees no opcode; the register number decides
+    there."""
     edges, outputs, col = _encoder_colouring(chunk)
     out = {}
     for reg, node in outputs.items():

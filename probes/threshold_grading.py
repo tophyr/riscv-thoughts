@@ -10,7 +10,7 @@ them apart in proportion to how likely such an input is.
             under the behaviour anchor's input distribution, over dk in 1,
             3, 17, 63, 255 — gaps other than powers of two, which change one
             or two bits of the threshold and read close to a space that
-            reads its bits (EXPERIMENT_LOG, "The behaviour anchor")
+            reads its bits (EXPERIMENT_LOG, phase 17)
   anchor    the same chords between Φ's targets, each averaged over 8 draws
             of anchor states, beside Φ's own noise: one threshold against
             itself on independent draws

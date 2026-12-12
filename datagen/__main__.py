@@ -15,11 +15,10 @@ reports throughput (batch/s, MB/s).
     python -m datagen 8:<(nc odin 6464) --rule branch+cap=8 | train_t2_encoder.py ...
     cat corpus.rvt | python -m datagen --rule single --count 250000 | train_encoder.py ...
 
-There is intentionally NO single-worker mode and NO --n-batches (per-worker
-counts). A lone single-core generator cannot keep a GPU fed (generation is
-CPU-bound Python, one process pins one core), so it is the project's standard
-way to silently starve a training run. Workers here are an INTERNAL function
-with no command line of their own — you cannot run one by hand, by design.
+There is intentionally NO single-worker mode and NO per-worker batch count. A
+lone generator cannot keep a GPU fed (generation is CPU-bound, one process per
+core), so it silently starves a training run. Workers are an INTERNAL function
+with no command line of their own.
 `--gen-count 0` disables generation entirely (pure mux of the external inputs).
 
 Worker lifecycle is OS-enforced: each worker arms PR_SET_PDEATHSIG so the
@@ -354,8 +353,8 @@ class _InputParseError(Exception):
     malformed batch means the stream is corrupt (a truncated transfer, a
     schema/dtype mismatch, a non-RVT input), so we fail the whole run loudly
     rather than silently drop the source and train on a partial/wrong corpus.
-    A CLEAN end-of-stream (`read_bytes` → None) is NOT this — it just drains
-    the source."""
+    A CLEAN end-of-stream (`read_batch_bytes` → None) is NOT this — it just
+    drains the source."""
 
 
 def mux_fifo(files, weights, writer, fmt, labels):
@@ -500,8 +499,7 @@ class WorkerPool:
 
 
 class _GenCfg:
-    """Plain container of generation params handed to each forked worker.
-    (Picklable-irrelevant under fork, but kept simple and primitive anyway.)"""
+    """The generation params handed to each forked worker."""
     __slots__ = ('rule', 'batch_size', 'n_states', 'heldout_anchors',
                  'max_invalid_window',
                  'config', 'worker_log_every')
@@ -530,11 +528,11 @@ def main():
     g.add_argument('--batch-size', type=int, default=384,
                    help='Rows per batch, one chunk each.')
     g.add_argument('--n-states', type=int, default=8,
-                   help='Anchor states per batch: the input points the '
+                   help='Anchor states per row: the input points the '
                         'value-prediction target is executed at.')
     g.add_argument('--heldout-anchors', action='store_true',
-                   help='Execute every batch at the fixed held-out anchor set '
-                        'instead of a fresh draw per batch: for scoring '
+                   help='Execute every row at the fixed held-out anchor set '
+                        'instead of a fresh draw per row: for scoring '
                         'corpora, never for training.')
     g.add_argument('--max-invalid-window', type=int, default=32,
                    help='Token-length cap on injected invalid windows.')

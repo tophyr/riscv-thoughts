@@ -441,13 +441,6 @@ class TokenEmbedder(nn.Module):
         return x[:, 0]
 
 
-# Head hidden capacities. Never tuned, so they live here as named constants
-# rather than constructor params. vp_head's DEPTH is not an implementation
-# detail: it is the only consumer a T2 essence has, so its capacity is an
-# implicit claim about what the next tier will be able to read, and `vp = 0` at
-# a deeper head is a strictly weaker statement than at a shallow one. Quote the
-# depth with the number. T1's is the smallest that reaches correct results
-# (METRICS.md).
 class VPHead(nn.Module):
     """The vp value-prediction head, `depth` hidden layers of _VP_HIDDEN as a
     pre-activation residual MLP: h = W0·x, then h += W·relu(LN(h)) per block,
@@ -492,7 +485,7 @@ def _popcount(v):
 
 def relational_features(x, o, offsets=None):
     """How each output relates to each input, per state: x (..., P) and
-    o (..., O) int64 32-bit values -> (..., O, P, 127): the bits of o XOR x
+    o (..., O) int64 32-bit values -> (..., O, P, 113): the bits of o XOR x
     and of o - x (each ±1), and the agreement between o's bits and x's bits
     shifted by each offset in _OFFSETS (from -1 to 1). A relation an operation
     imposes — a constant offset or mask, a shift — is the same in every state,
@@ -504,7 +497,7 @@ def relational_features(x, o, offsets=None):
     bits = lambda v: 2.0 * ((v.unsqueeze(-1) >> sh) & 1).float() - 1.0
     k = torch.tensor(_OFFSETS, device=x.device) if offsets is None else offsets
     xs = torch.where(k >= 0, (x.unsqueeze(-1) << k.clamp(min=0)) & _M32,
-                     x.unsqueeze(-1) >> (-k).clamp(min=0))           # (...,1,P,63)
+                     x.unsqueeze(-1) >> (-k).clamp(min=0))           # (...,1,P,len(_OFFSETS))
     keep = torch.where(k >= 0, _M32 ^ ((1 << k.clamp(min=0)) - 1), (1 << (32 + k.clamp(max=0))) - 1)
     agree = 1.0 - 2.0 * _popcount((o.unsqueeze(-1) ^ xs) & keep).float() / (32 - k.abs()).float()
     return torch.cat([bits(o ^ x), bits((o - x) & _M32), agree], -1)
@@ -538,6 +531,8 @@ class BehaviourAnchor(nn.Module):
         self.out = nn.Sequential(nn.Linear(hidden, 2 * hidden), nn.ReLU(),
                                  nn.Linear(2 * hidden, 2 * hidden), nn.ReLU(),
                                  nn.Linear(2 * hidden, d_out))
+        # Constant tensors must be buffers: one created in forward() is a host-to-device
+        # copy, which the captured training step forbids and the uncaptured unit tests miss.
         self.register_buffer('shifts', torch.arange(nb), persistent=False)
         self.register_buffer('offsets', torch.tensor(_OFFSETS), persistent=False)
         self.register_buffer('slots', torch.arange(max_positions + max_written), persistent=False)
@@ -569,6 +564,11 @@ class BehaviourAnchor(nn.Module):
         return self.out(torch.einsum('bwh,bw->bh', self.state(h + self.bias), w))
 
 
+# Head hidden widths: never tuned, so constants rather than constructor params.
+# vp_head's DEPTH is a parameter and not an implementation detail: the head is
+# the only consumer a T2 essence has, so its capacity is an implicit claim about
+# what the next tier can read, and `vp = 0` at a deeper head is a weaker
+# statement than at a shallow one. Quote the depth with the number (METRICS.md).
 _IN_SCORE_HIDDEN = 256
 _ANCHOR_HIDDEN = 64   # Φ's width: its per-(state, output, input) encoding is the
                       # memory bound when each row brings 16 neighbours at 256 states

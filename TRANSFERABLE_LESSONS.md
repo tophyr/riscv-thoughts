@@ -21,7 +21,8 @@ architectural constraints, and evaluation pitfalls.
 Any mechanism that operates through vector scaling (soft gating, dropout,
 magnitude modulation) is invisible to cosine-based losses. The gradient
 of cos_sim with respect to scale is zero. This caused: margin dead zones
-in contrastive loss, gate drift in variable-K gating, dropout producing
+in contrastive loss, drift in gates that chose how many output vectors
+to use, dropout producing
 fake diversity that didn't affect the loss. If using cosine-based metrics,
 all trainable components must operate through *direction*, not magnitude.
 
@@ -60,7 +61,8 @@ and what training destroys.
 
 ### 6. Overcomplete output spaces enable shortcut solutions
 
-With 9,470 training samples in 131,072 dimensions (16 slots × 8192),
+With 9,470 training samples in 131,072 dimensions (16 output vectors of
+8,192 each),
 any loss was trivially satisfiable through combinatorial tricks (assigning
 near-orthogonal directions per sample). The optimizer found solutions
 that satisfied every metric without learning any semantic structure.
@@ -94,7 +96,8 @@ not of the specific architecture.
 
 ### 9. Residual connections amplify shared bias
 
-Perceiver-style residual connections around cross-attention caused
+Residual connections around a cross-attention layer (as in the Perceiver
+architecture) caused
 input-independence: cross-attention output (dominated by bias, norm ~300)
 overwhelmed the residual stream (norm ~1.8). Since bias makes all
 cross-attention outputs identical across inputs, the residual stream
@@ -105,8 +108,8 @@ information flow.
 ### 10. Partial injection into frozen models corrupts non-injected layers
 
 Injecting learned representations at a subset of a frozen model's
-layers (with zeros at other layers) produced garbage even with perfect
-oracle representations. The zeros corrupt attention at non-injected
+layers (with zeros at other layers) produced garbage even when the injected
+representations were perfect. The zeros corrupt attention at non-injected
 layers. Either inject at all layers or use a mechanism (like prefix
 tokens) that the frozen model processes natively.
 
@@ -135,8 +138,9 @@ discriminability.
 ### 13. Test components in isolation
 
 Full-architecture runs failed ambiguously — multiple interacting
-failures masked each other. Isolated component tests (oracle K/V
-injection, single-slot pooling, layer sweeps) gave clear, actionable
+failures masked each other. Isolated component tests (injecting
+known-good keys and values, pooling into a single output vector, sweeping
+which layers to inject at) gave clear, actionable
 answers. When something doesn't work, decompose and test each part
 independently before changing the whole system.
 

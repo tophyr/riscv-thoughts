@@ -4,13 +4,13 @@
 > an explicit non-goal of the current work, whose objective is faithful,
 > equivalence-collapsing compression. No decoder exists in the tree.
 > The measurements cited below were made on single-instruction encoders that
-> predate the rename-equivariant register-state machine of RISCV_DESIGN.md;
-> none has been repeated on it.
+> predate the register-state machine encoder of RISCV_DESIGN.md; none has been
+> repeated on it.
 >
 > **The tag `tombstones/transformer_based_decoder_example` holds one possible
-> decoder** — an autoregressive transformer trained with teacher-forced
-> cross-entropy against a frozen encoder. Its architecture is **not**
-> validated against the equivariant encoder and **not** a goal direction; the
+> decoder** — an autoregressive transformer trained against a frozen encoder
+> to predict each token from the true tokens before it. Its architecture is
+> **not** validated against the current encoder and **not** a goal direction; the
 > proposer + verifier search this document describes is a different shape.
 > `git show tombstones/transformer_based_decoder_example` is the commit that
 > removed it, so the diff carries the full code.
@@ -141,18 +141,19 @@ learning on automatically-generated pairs — no human labels needed.
 Two alternative signals, measured on the same single-instruction encoder, are
 weaker as the primary training loss:
 
-- **Compressor-as-loss (Gumbel-softmax / round-trip):** decoder
-  outputs re-compress near the target, but the decoder learns to
+- **Compressor-as-loss (round-trip):** the decoder's token choices are made
+  differentiable (Gumbel-softmax, a relaxation of sampling) so that
+  its outputs can be trained to re-compress near the target, but it learns to
   produce "valid-looking garbage" that happens to compress nearby
   rather than the actual instruction. Adding an instruction-
   validity guardrail would likely fix this, but validity is a
   discrete predicate — enforcing it non-differentiably pushes
-  the method into REINFORCE territory, losing the "clean
+  the method into reinforcement learning, losing the "clean
   differentiable chain" that motivated the approach in the first
   place.
-- **REINFORCE with execution reward:** works (23% exec-equivalence
-  rate on a frozen encoder) but high variance and converges much
-  slower than CE. Useful as a fine-tune on top of CE, not as
+- **REINFORCE (a policy-gradient method) rewarded by execution:** works —
+  23% of decodings execution-equivalent on a frozen encoder — but has high
+  variance and converges much slower than CE. Useful as a fine-tune on top of CE, not as
   primary training.
 
 CE appears to fight execution equivalence, since it penalizes valid
@@ -221,18 +222,18 @@ thought space that are never visited don't waste decoder capacity.
 The decoder strategy is orthogonal to the compressor architecture.
 It works the same way whether the compressor is:
 
-- The current equivariant T1/T2 register-state-machine encoder
+- The current T1/T2 register-state machine encoder
 - Any future tier (T3+) on the same core
 - The deferred streaming segmenter with learned gates
 
 At every level: the compressor produces a vector, the decoder inverts
-it. The compressor is the oracle, the decoder is the proposer. The
+it. The compressor is the verifier, the decoder the proposer. The
 training signal is always the same: compress the proposal, measure
 distance to target.
 
 For the streaming architecture specifically, decoding becomes
-sequential: the decoder produces L0 tokens, the streaming compressor
-processes them and emits L1 vectors, and the system checks whether
+sequential: the decoder produces tokens, the streaming compressor
+processes them and emits level-1 vectors (STREAMING_COMPRESSOR.md), and the system checks whether
 the emitted vectors match the target sequence. The decoder gets
 feedback at each emission, not just at the end -- richer training
 signal, faster convergence.
@@ -246,7 +247,7 @@ signal, faster convergence.
    instruction). Informed init converges faster but might miss
    distant equivalences.
 
-2. **Gumbel-softmax temperature schedule.** High temperature early
+2. **The round-trip relaxation's temperature schedule.** High temperature early
    (explore), low temperature late (commit). How to anneal without
    getting stuck.
 

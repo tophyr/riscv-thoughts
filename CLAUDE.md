@@ -66,11 +66,11 @@ not know you need.
    is padded to identical (B, max_tokens, max_n_instrs) so PyTorch's caching
    allocator doesn't fragment. Stochastically-varying batch shape is a real OOM
    trigger (it OOMed a T1 run at ~step 500). The targets come from
-   `max_chunk_len = rule.max_len` (`collect_into_batches`,
-   `datagen/batch.py:668`).
-   This is why a `--rule` with no cap is REJECTED (datagen skill, `--rule`
-   grammar). Don't add a
-   code path that emits a differently-shaped batch mid-run.
+   `max_chunk_len`, which each worker sets to `rule.max_len`
+   (`_build_batches_iter`, `datagen/__main__.py`; `collect_into_batches`,
+   `datagen/batch.py`). This is why a `--rule` with no cap is REJECTED
+   (datagen skill, `--rule` grammar). Don't add a code path that emits a
+   differently-shaped batch mid-run.
 
 3. **EVERY rule ships the per-output value targets (`OB == B`).**
    `single` (T1) and multi-instruction (T2) rules both go through
@@ -97,7 +97,7 @@ not know you need.
    role and colour too, and are singled out by register number; either choice
    gives the same set of outputs, so a rename presents the evaluator another
    draw of values, not another layout
-   (`test_roles.py::test_equivalent_chunks_hand_the_evaluator_the_same_values`).
+   (`datagen/tests/test_roles.py::test_equivalent_chunks_hand_the_evaluator_the_same_values`).
    The encoder seeds each leaf from the same colouring computed from the wiring
    it is given (`RegisterStateMachine._prepass`, `compressor/model.py`). The
    oracle's colouring (strings) and the encoder's (fixed random features)
@@ -117,23 +117,23 @@ not know you need.
    witness states (`instruction_reads`, `datagen/compare.py`), so a per-row
    anchor draw can never flip a label; `in_slot_regs` (the binding target)
    lists them in first-read order, a dead instruction's included
-   (`_input_order`). A dead instruction — overwritten before anyone reads it —
+   (`_input_order`, `datagen/compare.py`). A dead instruction — overwritten before anyone reads it —
    is pruned from the colouring by a backward pass from the final writers, in
    the oracle (`datagen.signature.live_nodes`) and in the encoder alike, so
    its reads leave no trace in any colour; they remain in the binding.
 
-5. **x0 is fixed under relabeling.** `random_perm`/`relabel` require `perm[0]==0`
-   (`datagen/generate.py:312,326`; the check is `datagen/generate.py:334-335`).
+5. **x0 is fixed under relabeling.** `random_perm` draws and `relabel` requires
+   `perm[0]==0`; `relabel` raises otherwise (both `datagen/generate.py`).
    x0 is hardwired zero, not a register.
 
 6. **Memory-op chunks get no aux (V1 scope).** `build_targets`
-   (`datagen/batch.py:606`) skips chunks containing LOAD/STORE because their
-   `Precomputed` is unavailable — `precompute_chunk` raises
-   NotImplementedError on memory ops (`datagen/compare.py:719-721`). The
+   (`datagen/batch.py`) skips chunks containing LOAD/STORE because their
+   `Precomputed` is unavailable — `precompute_chunk` (`datagen/compare.py`)
+   raises NotImplementedError on memory ops. The
    chunk's tokens are still shipped (so the encoder sees them for
    magnitude/validity), but its aux row is zero-mask / `AUX_CE_IGNORE` and its
    value-prediction row is masked off via `out_regs_valid=False`
-   (`_values_from_precomputeds`, `datagen/batch.py:409`).
+   (`_values_from_precomputeds`, `datagen/batch.py`).
 
 7. **The behavioral distance compares two rows' register files at the SAME
    inputs, placed by canonical role, minimised over placements.** Every chunk
@@ -157,8 +157,8 @@ not know you need.
    states' importance weights p/q. One placement suffices only because p is
    exchangeable across input positions, so every placement sees the same
    distribution: a draw that makes one position special, or a mean that
-   drops the weights on aimed states, gives two equivalent chunks whose
-   canonical orders differ different anchors, with no error
+   drops the weights on aimed states, gives different anchors to two
+   equivalent chunks whose canonical orders differ, with no error
    (`datagen/tests/test_anchor_states.py`). A row's neighbours (`nb_*`,
    rows only Φ sees) are recorded at that row's own states and weights, so
    they ship no inputs of their own: the trainer hands a neighbour its row's

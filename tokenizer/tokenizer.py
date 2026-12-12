@@ -10,7 +10,7 @@ Token layout per instruction type (all start with opcode token):
   Load:    [OP] [RD] [RS1] [NEG?] [H] [H] [H]
   Store:   [OP] [RS2] [RS1] [NEG?] [H] [H] [H]
   Branch:  [OP] [RS1] [RS2] [NEG?] [H] [H] [H] [H]
-  U-type:  [OP] [RD] [H] [H] [H] [H] [H]
+  U-type:  [OP] [RD] [NEG?] [H] [H] [H] [H] [H]
   JAL:     [OP] [RD] [NEG?] [H] [H] [H] [H] [H] [H]
   JALR:    [OP] [RD] [RS1] [NEG?] [H] [H] [H]
 

@@ -171,14 +171,10 @@ class TestAuxTargets:
         assert pre.pc_explicit is False
 
     def test_canonical_positions_go_to_behavioral_inputs(self):
-        """Behavioral input i must execute at canonical position i+1.
-
-        The value-prediction head is fed `anchor[:, k+1]` for input slot k, and
-        `in_slot_regs[k]` is the k-th behavioral input, so the baseline has to
-        put that input at that position. Spending a position on a live-but-
-        non-behavioral input shifts every later input off its slot: the target
-        then depends on a read that never reaches the encoder, and two chunks
-        the encoder cannot tell apart get different targets.
+        """Behavioral input i executes at position i+1 of the draw, and a read
+        with no effect on any output takes no position: spending one on it
+        shifts every later input onto other values, so two chunks differing
+        only in that read get different targets.
 
         `XOR rd,rs,rs` is the constant 0, so its source is read but not
         behavioral.
@@ -201,8 +197,7 @@ class TestAuxTargets:
         The model is exactly equivariant by construction, so a chunk and its
         rename produce the same representation; if the oracle labels them
         differently, one of the two is being graded against a target it cannot
-        distinguish. `state_max_err` checks this for the model and nothing
-        checked it for the targets.
+        distinguish.
 
         `out_regs` is asserted EQUAL rather than permuted: canonicalization
         re-sources inputs by read position, so the VALUES are register-name
@@ -213,10 +208,9 @@ class TestAuxTargets:
         anchors = _anchors(8)
         rng = np.random.default_rng(0)
         chunks = [
-            # regression anchor: canonical position 1 IS register x1, so this
-            # chunk writes x1 exactly the value x1 already held. Deciding
-            # "unmodified" from that made the emitted supervision depend on
-            # register names.
+            # Position 1 IS register x1, so this chunk writes x1 the value it
+            # already held: deciding "unmodified" by value would make the
+            # supervision depend on register names.
             [Instruction('ADD', 1, 7, 0)],
             [Instruction('ADD', 5, 3, 4), Instruction('ADDI', 6, 5, 100)],
             [Instruction('SLTIU', 4, 9, -300), Instruction('ADDI', 8, 9, 12)],
@@ -313,7 +307,7 @@ def test_chain_group_leaves_a_single_instruction_alone():
 
 
 def test_chain_rate_raises_composed_density_without_moving_opcodes():
-    """The point of the knob: more dataflow composition, same opcode mix."""
+    """Chaining raises dataflow composition and leaves the opcode mix alone."""
     import itertools
     from collections import Counter
     import numpy as np

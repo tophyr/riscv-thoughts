@@ -15,15 +15,16 @@ Do not begin the task until step 4 is answered.
 ## 1. Read the docs, in order
 
 Follow README's **Reading order** section. It ends at `TODO.md`, which holds the
-live mission, the open tasks, the constraints, and the dead ends.
+mission, the open tasks and their constraints, and where the work stands; the
+approaches already ruled out are in the experiment log.
 
 `EXPERIMENT_LOG.md` is an index over `EXPERIMENT_LOG/`, one file per phase. Read
 the index, then the phases it marks live. Older phases are superseded design
 kept because their dead ends are load-bearing — open one when you are about to
 revisit the question it settled, not by default.
 
-`CLAUDE.md` (already in context) carries the verification protocol and the data
-pipeline's silent-corruption invariants. The rest of the pipeline guide —
+`CLAUDE.md` (already in context) carries the rule for refactors and checkpoint
+compatibility, and the data pipeline's silent-corruption invariants. The rest of the pipeline guide —
 commands, flags, the RVT format, multinode operation — is the `datagen` skill;
 invoke it if the task touches `datagen/`, the RVT format, or the stream tools,
 rather than working from memory.
@@ -59,8 +60,8 @@ Numbers in this project have scope conditions that are easy to miss:
   99.8% (METRICS.md, "Reading the error budget"). Use the probe the task names,
   not the aggregate.
 - **Know what a metric certifies.** `vp` scores the essence composed with a
-  readout that must EVALUATE it, at 64 held-out anchor states no model trains
-  on. `vp = 0` means that readout is exact at those states; the readout's depth
+  readout that must EVALUATE it, at a fixed set of 64 input states no model
+  trains on. `vp = 0` means that readout is exact at those states; the readout's depth
   is part of the claim and is quoted with the number (METRICS.md, "vp").
 - **Calibrate every probe** against a quantity known independently, and against
   the base rate. A probe scoring at the majority-class frequency has learned

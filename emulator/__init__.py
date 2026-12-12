@@ -3,13 +3,13 @@
 Two independent emulator implementations for different jobs:
 
 - `cpu_emulator` (sequential, Python, numpy): instruction-by-instruction
-  execution with full state, control flow, and memory. Used for ground-
-  truth execution, data generation, and correctness testing.
+  execution with full state, control flow, and memory. Its `Instruction`
+  is the instruction type used throughout the repo, and its execution is
+  the ground truth the datagen oracles are tested against.
 
-- `gpu_emulator` (batched, PyTorch, torch.where): all 37 opcodes in
-  parallel via tensor ops, no per-item control flow, no real memory.
-  Used inside training loops for REINFORCE execution-equivalence
-  rewards where speed matters more than fidelity.
+- `gpu_emulator` (batched, PyTorch, torch.where): one instruction per lane
+  for all 37 opcodes, no control flow across instructions, and loads read
+  a hash of the address instead of real memory.
 
 These are NOT interchangeable — they have different interfaces because
 they solve different problems. Import the one you need:

@@ -283,7 +283,7 @@ class TestExecuteMaxSteps:
 
 
 class TestEquivalences:
-    """Semantic-preserving transformations from the design doc."""
+    """Pairs of programs that must end in the same register file."""
 
     def test_strength_reduction_shift_vs_add(self):
         regs = random_regs(np.random.default_rng(42))
@@ -458,7 +458,7 @@ class TestUnsignedAndShiftOverrides:
 
 
 class TestJALR:
-    """JALR was untested on the CPU. Link = pc+4, target = (rs1+imm) & ~1."""
+    """JALR: link = pc+4, target = (rs1+imm) & ~1."""
 
     def test_link_and_target(self):
         regs = np.zeros(32, dtype=np.int32)

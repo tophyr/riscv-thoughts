@@ -48,7 +48,7 @@ from compressor.train import (_split_to_per_instruction, _t2_assemble,
                               _t1_wiring, vp_predict, _value_bits,
                              _vp_cost, vp_assignment, vp_aligned)
 from datagen import RVT_FORMAT, Batch, AUX_CE_IGNORE, padding_mask
-from datagen.signature import COMMUTATIVE
+from datagen.signature import COMMUTATIVE, output_inputs
 from datagen.generate import PARTNER_GROUPS, materialize, sample_binding
 from emulator import Instruction
 from scripts._common import resolve_device, load_frozen_encoder, load_t2
@@ -138,13 +138,14 @@ for batch in batches():
     for b in np.nonzero(batch.out_regs_valid)[0]:
         instrs = chunk_instrs(batch, b)
         writer = {ins.args[0]: ins.opcode for ins in instrs}
+        deps = output_inputs(instrs)
         for k in range(out_slot.shape[1]):
             if not va[b, k]:
                 continue
             h = int(ex[b, :, k].sum()); n = ex.shape[1]
             hits += h; total += n
             op = writer.get(int(batch.out_slot_regs[b, k]), '?')
-            nin = int((batch.out_inputs[b, k] != AUX_CE_IGNORE).sum())
+            nin = len(deps.get(int(batch.out_slot_regs[b, k]), []))
             for d, key in ((by_op, op), (by_nin, nin)):
                 f = d.setdefault(key, [0, 0]); f[0] += h; f[1] += n
 print(f'\n  vp at held-out anchors: {100 * hits / max(total, 1):.4f}% exact  '

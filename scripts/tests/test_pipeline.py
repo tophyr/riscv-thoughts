@@ -82,7 +82,7 @@ def _count_batches(data):
 
 def _first_header(data):
     """Unpack the first batch's RVT dimension header:
-    (B, max_tokens, max_n_instrs, n_anchors, OB, max_out_inputs)."""
+    the fields of `RVT_FORMAT.header_fields`, in order."""
     sys.path.insert(0, str(ROOT))
     from datagen import RVT_FORMAT
     off = RVT_FORMAT.batch_prefix_size
@@ -175,7 +175,7 @@ class TestGenRules:
 
 
 class TestCount:
-    """`--count N` (folded in from the retired batch_slice): emit exactly N
+    """`--count N`: emit exactly N
     batches total across the pool, then stop and reap."""
 
     def test_count_caps_pool_output(self):
@@ -316,7 +316,7 @@ class TestMuxBatches:
 
 
 class TestThroughput:
-    """`-v` throughput reporting (folded in from the retired bench tool):
+    """`-v` throughput reporting:
     windowed batch/s + MB/s lines and a final summary, on a --count run."""
 
     def test_final_summary(self):
@@ -368,8 +368,7 @@ class TestStdin:
         assert _count_batches(out) == 12
 
     def test_count_bounds_piped_stdin(self):
-        """`--count` on a pure-mux stdin pass bounds it (the retired
-        `batch_slice --count` on a stream)."""
+        """`--count` on a pure-mux stdin pass bounds it."""
         corpus = gen(n_batches=10, seed=5)
         out, err, rc = run([PYTHON, '-m', 'datagen', '--gen-count', '0',
                             '--count', '3'], stdin=corpus)
@@ -498,8 +497,8 @@ class TestCorpusRecord:
 
 class TestTraining:
     def test_encoder_train_smoke(self):
-        """datagen | train_encoder smoke (single step): T1 runs the canonical
-        vp on the shipped out_regs at the anchors each batch carries."""
+        """datagen | train_encoder smoke (single step): T1 trains value
+        prediction on the output values and anchor states each batch carries."""
         data = gen(n_batches=2, batch_size=16)
         with tempfile.TemporaryDirectory() as tmp:
             out, err, rc = run([

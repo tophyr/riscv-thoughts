@@ -2,12 +2,11 @@
 
 Phase 13 showed that register renaming, a non-abelian permutation group, has
 only the trivial additive shadow (every finite-order element maps to zero in a
-vector space — the torsion argument, RISCV_DESIGN.md "The symmetry, and why a
-rename cannot be a vector addition"), so no loss on a flat vector forms
+vector space — the torsion argument, RISCV_DESIGN.md "Why a rename cannot be learned as a vector offset"), so no loss on a flat vector forms
 king−queen rename arithmetic and binding stays the macro organizer. This phase
 builds the rename symmetry into the representation instead of coercing the
 geometry with a loss. The design rationale is in RISCV_DESIGN.md
-("Rename-Equivariant Compressor").
+("The encoder").
 
 ## The architecture
 

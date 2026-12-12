@@ -39,10 +39,10 @@ reaches **99.9364%** at two instructions — 512 failing (row, output-slot, anch
 triples out of 805,408 — graded on `configs/instr_alu_writers.json` at `cap=2`
 after training at a chain rate of 0.10 for 2M steps, over the frozen T1
 `t1_writers_250k_rank`, at `--d-out 512` with a one-hidden-layer
-value-prediction head. Four architecture changes carry it to 99.83%: the
-per-slot write step fed into the essence pool, canonical read position as the
-input registers' leaf identity, per-head pool value projections, and two
-corrections to the oracle's supervision (findings 14 and 24). The rest comes
+value-prediction head. Three architecture changes and two corrections to the
+oracle's supervision carry it to 99.83%: the per-slot write step fed into the
+essence pool, canonical read position as the input registers' leaf identity,
+per-head pool value projections, and the corrections of findings 14 and 24. The rest comes
 from the training corpus: chunks where one instruction consumes another's
 result are ~4.7% of a randomly drawn corpus and the hardest shapes a fraction
 of a percent, and generating more of them accounts for it (finding 30). ~96% of
@@ -119,8 +119,9 @@ located.
 T1's essence carries a single instruction perfectly — its own value prediction
 is exact and a fitted readout recovers the 12-bit immediate at 100.000% — so
 nothing is lost in what T2 is handed. Scaling T2's dimensions and training steps
-barely moved vp either. Width does matter in one place, the pool's per-slot
-projection (finding 16).
+barely moved vp either. Width matters in two specific places: the pool's
+per-slot projection (finding 16), and the value path's width once, from
+`d_out` 256 to 512 (finding 17).
 
 **2. The information survives inside the encoder and is destroyed on the way
 out.** At 2 instructions, a readout recovers 80% of the output bits from the
@@ -134,7 +135,7 @@ deliberate and load-bearing property — but it also means the essence receives
 an unordered bag of results with nothing marking which register was written
 first. The target indexes outputs by write order, so the essence must
 nonetheless encode *"output 1 is this, output 2 is that"* — a demand of the
-first-read frame, not of the register function (RISCV_DESIGN, "GVN").
+first-read frame, not of the register function (RISCV_DESIGN, "Value numbering (GVN)").
 
 **4. One number per register fixes most of it.** Feeding the pool each slot's
 **write step** (`pool_extra=write_time`) supplies the missing ordering. It is
@@ -853,7 +854,8 @@ output, whatever value it receives, so no value test remains to depend on
 register names, and `ADD x5,x5,x0` reads and writes x5. Calling it a no-op would
 make the targets impose "identity equals the empty chunk" on the binding — an
 equivalence for the essence to learn (finding 18). The figures in findings
-24–33 were measured under an intermediate rule that kept the value test for
+24–32, and in finding 33 up to its read-pulse change, were measured under an
+intermediate rule that kept the value test for
 registers the chunk had read, which disagreed with the name-dependent rule on
 0.10% of len=2 chunks and 0.30% at len=4.
 
@@ -917,7 +919,7 @@ scorecard verifies a T1 is intact; it cannot rank T1s.
   exact, against base rates of 5.90% and 0.024%.
 
 The settings themselves are fixed on first principles rather than on this table
-— see RISCV_DESIGN.md, "Leaf identity for input registers".
+— see RISCV_DESIGN.md, "The colour of an input".
 
 **26. The adder works; the CONSTANT it adds is wrong.** The head's prediction
 for a composed ADD-family slot equals the known summands plus some plausible
@@ -1051,7 +1053,7 @@ subsets.** What separates the arms is whether the WRITER carries a carry: an
 **The trained head is below a specialised depth-1 readout on EVERY arm**, by 7
 to 45 points, on the same frozen essence it reads itself. Read that against the
 natural distribution, where a fitted readout LOSES to the trained head (76.6%
-exact on depth-2 slots against 94.69%, finding 17's staging arms): the head is
+exact on depth-2 slots against 94.69%): the head is
 near-optimal for the distribution it serves, and these arms are a measure-zero
 slice of it. The gap is the cost of one head serving the whole corpus, which is
 why rebalancing the head alone does not recover it — fine-tuning it on a
@@ -1880,8 +1882,8 @@ classes are separated by the target, not left untrained.
   principles rather than on measurement, which cannot resolve differences this
   small (finding 25): the compressor must be a deterministic function of its
   input, the rank *is* the canonical position the target is expressed in, and a
-  symmetric pool is structurally blind to write order. RISCV_DESIGN.md, "Leaf
-  identity for input registers", carries the argument. The commutative-collapse
+  symmetric pool is structurally blind to write order. RISCV_DESIGN.md, "The
+  colour of an input", carries the argument. The commutative-collapse
   cost recorded in finding 11 is accepted, though its size is not established.
 - **Build the vp target in the behavioral canonical frame** — the same frame
   T1's emitted binding and T2's read ranks are in, so the target is a function

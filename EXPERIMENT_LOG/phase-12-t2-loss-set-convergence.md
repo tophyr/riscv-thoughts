@@ -124,8 +124,8 @@ ratio and variance are linear measures, so these counts are lower bounds.
 
 ## The vp value transform
 
-vp regresses against `sign(x)·log1p(log1p|x|)`, the double log of the
-Hungarian-bijection behavioral distance. It crushes 59% of targets into a
+vp regresses against `sign(x)·log1p(log1p|x|)`, the same double log that
+phase 11's Hungarian-bijection behavioral distance applies to register deltas. It crushes 59% of targets into a
 0.41-wide saturation band, a likely contributor to the low rank. A single
 signed log would keep ~18× more resolution on large values; untested in this
 phase.

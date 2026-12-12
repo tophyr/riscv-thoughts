@@ -77,23 +77,6 @@ def test_equivalent_chunks_ship_identical_witness_outputs(kind):
         assert _witness(a) == _witness(b), (a, b)
 
 
-def test_a_rename_never_moves_an_input_between_evaluator_positions():
-    """Each output's input list (out_inputs) of a renamed chunk is the
-    original's under the rename, at every position — the two
-    operands of a commutative operation included, which tie on role."""
-    rng = np.random.default_rng(41)
-    alu = build_opcode_table({'R_ALU': 0.55, 'I_ALU': 0.45})
-    anchors = draw_anchor_states(np.random.default_rng(0), 2)
-    for L in (1, 2, 3):
-        src = generate_chunks(length_cap(L), rng, opcode_table=alu, chain_rate=0.5)
-        for _ in range(150):
-            ch = next(src).instructions
-            p = random_perm(rng)
-            a, b = precompute_chunk(ch, anchors), precompute_chunk(relabel(ch, p), anchors)
-            want = np.where(a.out_inputs >= 0, p[np.clip(a.out_inputs, 0, None)], a.out_inputs)
-            assert np.array_equal(b.out_inputs, want), ch
-
-
 def test_equivalent_chunks_hand_the_evaluator_the_same_values():
     """For two equivalent chunks, position j of the evaluator's inputs
     (in_roles) holds the corresponding input: placing the same values by

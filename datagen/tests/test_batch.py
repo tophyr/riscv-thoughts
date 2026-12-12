@@ -338,7 +338,6 @@ def test_pack_rejects_aux_first_dim_mismatch():
         pc_writes=np.zeros((2,), dtype=bool),
         in_slot_regs=np.full((2, 32), AUX_CE_IGNORE, dtype=np.int8),
         out_slot_regs=np.full((2, 16), AUX_CE_IGNORE, dtype=np.int8),
-        out_inputs=np.full((2, 16, 32), AUX_CE_IGNORE, dtype=np.int8),
         precomputed=[None, None],
     )
     with pytest.raises(ValueError, match='aux_payload first dim'):
@@ -456,7 +455,7 @@ def test_fixed_shape_with_invalids():
 
 def test_fixed_shape_single_rule_out_regs():
     """The `single` rule (T1) ships per-output values (OB==B) like every
-    other rule (the T1/T2 unification), at a fixed batch shape."""
+    other rule, at a fixed batch shape."""
     rng = np.random.default_rng(1)
     anchors = draw_anchor_states(np.random.default_rng(0), 4)
     gen = collect_into_batches(

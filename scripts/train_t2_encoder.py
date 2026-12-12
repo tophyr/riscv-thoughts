@@ -10,12 +10,13 @@ Supervision is value prediction, the binding heads, and (with
 the behaviour anchor.
 
 Usage (scripts/run_t2.sh is the canonical launcher):
-    python -m datagen --rule cap=2 --batch-size 384 --n-states 8 \\
-        --config configs/instr_alu_writers_chain010_degen025_aim050.json \\
-        --count 1000000 \\
-      | train_t2_encoder.py --t1-model runs/t1_anchor_degen_500k/encoder.pt \\
+    python -m datagen --rule cap=2 --batch-size 128 --n-states 8 \\
+        --config configs/instr_alu_writers_chain010_degen025_aim050_nb16.json \\
+        --count 3000000 \\
+      | train_t2_encoder.py --t1-model runs/t1_anchor_nb16_s256_b128/encoder.pt \\
         --d-out 512 --op-cell-depth 4 --vp-head-depth 12 --n-pool-heads 16 \\
-        --distance-weight 1.0 --anchor-weight 1.0 --n-steps 1000000 --out-dir "$OUT"
+        --distance-weight 1.0 --anchor-weight 1.0 --lr 1.73e-4 --warmup-steps 30000 \\
+        --n-steps 3000000 --out-dir "$OUT"
 """
 
 import argparse
@@ -71,18 +72,19 @@ def main():
     p.add_argument('--pc-writes-weight', type=float, default=0.1,
                    help='BCE on pc_writes_head (does chunk write PC).')
     p.add_argument('--in-slot-weight', type=float, default=0.1,
-                   help='Mean CE over per-input-slot register heads.')
+                   help='ListMLE on the input-slot register ordering.')
     p.add_argument('--out-slot-weight', type=float, default=0.1,
-                   help='Mean CE over per-output-slot register heads.')
+                   help='ListMLE on the output-slot register ordering.')
     p.add_argument('--value-predict-weight', type=float, default=1.0,
-                   help='value prediction read from the essence: each '
-                        "output's value from the essence, the output's "
-                        "pointer and its inputs' values. The anchor states "
-                        'ride in each batch.')
+                   help='value prediction read from the essence: every '
+                        "output's value, predicted as a set from the essence "
+                        "and the values of the chunk's inputs in canonical "
+                        'role order, which ride in each batch.')
     p.add_argument('--anchor-weight', type=float, default=0.0,
                    help='squared chord between each row\'s essence and the '
-                        'behaviour anchor: a learned function of its register '
-                        'file at the witness states, pooled over placements.')
+                        'behaviour anchor Φ: a learned function of what the '
+                        'chunk does, averaged over anchor states drawn fresh '
+                        'for each row. With it on, the distance term grades Φ.')
     p.add_argument('--distance-weight', type=float, default=0.0,
                    help='MSE between every two rows\' essence distance and '
                         'their behavioral distance at shared witness states, '

@@ -1,9 +1,8 @@
 """Unit tests for compressor.train loss math and helpers.
 
 The trainers' loss functions are pure tensor math with hand-computable
-results on tiny inputs. Each test here pins an expected value that was
-either hand-derived from the formula or computed by reading the code —
-never a "returns a float" smoke check. Where a head's learned output
+results on tiny inputs. Each test here pins an expected value derived by
+hand from the formula — never a "returns a float" smoke check. Where a head's learned output
 would make the result opaque, we substitute a fixed (zero/constant)
 head so the *target side* of the loss is exercised deterministically.
 """
@@ -340,7 +339,7 @@ def test_listmle_loss_matches_plackett_luce():
 
 
 def test_listmle_loss_zero_filled_rows_stay_finite():
-    """The inf*0=nan guard (train.py:776-787): a row with fewer filled
+    """The inf*0=nan guard in `_listmle_loss`: a row with fewer filled
     slots than K_max, whose register 0 was masked at an earlier step,
     must still yield a finite loss (torch.where, not multiply-by-mask)."""
     # Row has filled [reg0, reg1] but K_max=3. After reg0 is chosen and
@@ -388,8 +387,7 @@ class _StubBindingModel:
 
 
 def test_binding_losses_jointly_satisfiable():
-    """The whole point of mirroring T2: every binding target can be met at
-    once. With heads predicting each target near-perfectly, all five losses
+    """Every binding target can be met at once. With heads predicting each target near-perfectly, all five losses
     go to ~0 simultaneously — there is no irreducible two-loss floor."""
     n_regs = 8
     # One row: reads regs {1,2} (slot order 1 then 2), writes {5}, no pc.

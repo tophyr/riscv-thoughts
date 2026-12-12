@@ -1,11 +1,10 @@
 """Training loops for the T1 and T2 encoders.
 
-Three public training functions — train_encoder, train_t2_encoder, and
-each a batch loop the CLI shells in scripts/ drive.
+Two public trainers — train_encoder (T1) and train_t2_encoder (T2), presets
+over one loop, train_compressor — each driven by a CLI shell in scripts/.
 
 Shared helpers (used by trainers, eval, and the acceptance suite):
   load_checkpoint           — load a torch.compile-aware state_dict.
-  encode_instrs             — tokenize + pad + encode an Instruction list.
   binding_losses            — rename-equivariant register-binding losses,
                               shared by the T1 and T2 encoder loops.
 """
@@ -25,7 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from tokenizer import BOS, EOS, PAD, VOCAB_SIZE, encode_instruction
+from tokenizer import BOS, EOS, PAD, VOCAB_SIZE
 from tokenizer.tokenizer import decode_instruction
 from datagen.compare import N_WITNESS
 from datagen import (
@@ -52,28 +51,6 @@ def load_checkpoint(path, device):
     """
     state = torch.load(path, map_location=device, weights_only=True)
     return {k.removeprefix('_orig_mod.'): v for k, v in state.items()}
-
-
-def encode_instrs(model, instrs, device):
-    """Tokenize, pad, and encode a list of Instructions to their essence
-    vectors. Registers enter as wiring (instruction_wiring) only — the essence
-    is a deterministic function of the instruction, so repeated calls on the
-    same input return the same point."""
-    encoded = [encode_instruction(i) for i in instrs]
-    max_len = max(len(e) for e in encoded)
-    n = len(encoded)
-    tok = np.full((n, max_len), PAD, dtype=np.int64)
-    pad = np.ones((n, max_len), dtype=np.bool_)
-    for i, e in enumerate(encoded):
-        tok[i, :len(e)] = e
-        pad[i, :len(e)] = False
-    wiring = np.array([instruction_wiring(i) for i in instrs], dtype=np.int64)
-    return model.encode(
-        torch.from_numpy(tok).to(device),
-        torch.from_numpy(pad).to(device),
-        torch.from_numpy(wiring[:, 0]).to(device),
-        torch.from_numpy(wiring[:, 1]).to(device),
-        torch.from_numpy(wiring[:, 2]).to(device))
 
 
 def resolve_device(spec):
@@ -152,7 +129,7 @@ _PACK_ALIGN = 16
 def _pack_step_arrays(batch, split, *, vp, valid, distance, anchor):
     """Everything one training step copies to the device, as one aligned uint8
     buffer: the dense instruction grid, the binding and vp targets, and the
-    validity / immediate targets when those losses are on. Runs in the
+    validity, distance and anchor inputs when those losses are on. Runs in the
     prefetch workers so the trainer's main thread only stages a single buffer.
     Returns (packed or None for an all-invalid batch, specs, n_instrs, shape),
     specs listing (offset, dtype, shape) per array in _prep's order."""
@@ -208,8 +185,8 @@ def _value_bits(x):
     """Two's-complement 32-bit decomposition (LSB first) of an INTEGER tensor
     (RV32 register values). Returns (..., 32) float in {0,1}. Uniform
     resolution: the low bit — the +1 immediate distinguisher — is carry-free,
-    so it gets a clean gradient that loglog compression destroys (immediate-gap
-    finding). x MUST be an integer dtype — do NOT pre-cast to float32, which
+    so it gets a clean gradient that a log-compressed target would lose.
+    x MUST be an integer dtype — do NOT pre-cast to float32, which
     silently loses every bit above 2^24 and corrupts exactly the low bits we
     are here to supervise."""
     xi = x.to(torch.int64) & 0xFFFFFFFF
@@ -754,9 +731,7 @@ def run_train_loop(batch_source, *, model, opt, scheduler, log, device,
     `model` is the trainable module (its parameters are grad-clipped). Returns
     log.losses. start_step seeds the step counter (resume)."""
     if _is_cuda(device):
-        # TF32 tensor cores for fp32 matmul (~2-4x, ~1 bit precision). Set
-        # here so every trainer gets it uniformly (it had drifted to only
-        # T2, leaving T1 on slow fp32 matmuls).
+        # TF32 tensor cores for fp32 matmul (~2-4x, ~1 bit precision).
         torch.set_float32_matmul_precision('high')
     # The host's per-step tensor work is small; more intra-op threads than this
     # spin and contend with the stream's receive path, slowing the step ~7%.
@@ -846,8 +821,8 @@ def run_train_loop(batch_source, *, model, opt, scheduler, log, device,
 def _t1_wiring(batch):
     """Per single-instruction row, the GP wiring (in0, in1, out) the state
     machine routes on, decoded from the row's tokens. Invalid / undecodable
-    rows get (0, 0, 0) (x0, masked by the behavioral targets anyway). CPU-
-    side (no RVT-format change); returns three (B,) int64 arrays."""
+    rows get (0, 0, 0) (x0, masked by the behavioral targets anyway). Returns
+    three (B,) int64 arrays."""
     B = batch.tokens.shape[0]
     in0 = np.zeros(B, dtype=np.int64)
     in1 = np.zeros(B, dtype=np.int64)
@@ -890,8 +865,8 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
     core + losses folded in), the prefetcher, and the logging.
 
     Returns (model, losses). loss records: step, total, valid, live_in,
-    live_out, pc_writes, in_slot, out_slot, value_pred, n_chunks,
-    n_instrs.
+    live_out, pc_writes, in_slot, out_slot, value_pred, value_pred_phi,
+    distance, anchor, n_chunks, n_instrs.
 
     """
     device = resolve_device(device)
@@ -1002,8 +977,8 @@ def train_compressor(batch_iter, *, ingest, lower_encoder=None,
         return (ess.reshape(B, MNI, -1),
                 r0.reshape(B, MNI), r1.reshape(B, MNI), ro.reshape(B, MNI))
 
-    # ONE compiled CUDA-graph step (the one-graph fold): front-end + core + losses, all
-    # at a fixed-padded instruction count (B*MNI). Host-sync-free, static-shape.
+    # ONE compiled CUDA-graph step: front-end + core + losses, all at a
+    # fixed-padded instruction count (B*MNI). Host-sync-free, static-shape.
     def _fwd_loss(tok, pad, w0, w1, wo, active,
                   li, lo, pc, in_slot, out_slot, out_values, vp_mask, in_values,
                   in_roles, valid_f,
@@ -1123,7 +1098,7 @@ def train_encoder(batch_iter, *,
     rename-equivariant register-binding supervision (binding_losses):
     live_in/out + pc_writes BCE, in/out-slot ListMLE, plus value
     prediction, and, at distance_weight > 0, the behavioral distance term
-    (distance_loss).
+    (distance_loss); at anchor_weight > 0, the behaviour anchor (anchor_loss).
 
     d_event..n_pool_heads: the equivariant core's own dimensions, forwarded
                          unchanged to train_compressor — T1 and T2 share one
@@ -1138,19 +1113,13 @@ def train_encoder(batch_iter, *,
     on_log:              optional callable(model, losses, train_state=None)
                          called at the first log point at or after every
                          `save_every` steps (uniform across trainers).
-    compile_step:        torch.compile the forward+loss with CUDA graphs
-                         (mode='max-autotune'). The whole forward+loss+
-                         backward is captured as one graph (~9 launches vs
-                         ~485 eager), saturating the GPU (~99% vs ~50%) and
-                         ~2.5x faster. The loss path is sync-free +
-                         static-shape, so it captures cleanly.
+    compile_step:        torch.compile the forward+loss and, on CUDA, capture
+                         the whole step as one CUDA graph (run_train_loop).
                          Numerics differ slightly from eager (fusion / TF32
                          reduction order) — set False for a bit-faithful
                          eager run.
 
-    Returns (encoder, losses). losses[i] dict has keys: step, total,
-    valid, live_in, live_out, pc_writes, in_slot, out_slot, value_pred,
-    plus probe_* keys at each log point.
+    Returns (encoder, losses), the records as train_compressor's.
     """
     return train_compressor(
         batch_iter, ingest='tokens', d_out=d_out, d_model=d_model,
@@ -1172,8 +1141,8 @@ def train_encoder(batch_iter, *,
 # T2: per-chunk encoder over T1 emission vectors
 # ===========================================================================
 
-# Per-instruction max token count. Match datagen.batch.MAX_INSTR_TOKENS;
-# duplicated here only to avoid the cross-package import in a hot path.
+# Per-instruction max token count: tokenizer.tokenizer.MAX_INSTR_TOKENS, which
+# the tokenizer package does not export.
 _MAX_INSTR_TOKENS = 9
 
 
@@ -1297,7 +1266,7 @@ def _dense_chunk_grid(split_outputs, n_chunks, max_n_instrs):
     """Scatter the ragged per-instruction split into a FIXED-shape
     (n_chunks, max_n_instrs, ...) dense grid, so the frozen-T1 encode +
     predicted-binding routing can run INSIDE the single compiled CUDA-graph step
-    instead of as eager, variable-shape, per-step CPU dispatch (the throughput fold).
+    instead of as eager, variable-shape, per-step CPU dispatch.
 
     Padding slots (a chunk's missing instructions) are PAD-filled with
     active=0. T1 still encodes them, but they scatter to inactive T2 slots
@@ -1332,9 +1301,7 @@ def _t2_assemble(t1, split_outputs, n_chunks, max_n_instrs, device,
       chunk_t1   (n_chunks, max_n_instrs, d_t1)  — per-instr T1 essence (content)
       chunk_in0/in1/out (n_chunks, max_n_instrs) long — per-instr wiring
       chunk_active (n_chunks, max_n_instrs) float — 1 where an instr sits
-    Frozen-T1 essence is tag-invariant, so any in-distribution tag gives the
-    same content — we use a fresh random tag here purely to stay in
-    distribution. Padded slots route to x0 with active=0 (no-op in the core).
+    Padded slots route to x0 with active=0 (no-op in the core).
 
     route: 'binding' (default) derives T2's per-instruction wiring from
     T1's PREDICTED binding (_t1_predicted_wiring) — the tier-recursion path.
@@ -1392,17 +1359,6 @@ def t2_chunk_forward(t1, t2, split_outputs, n_chunks, max_n_instrs, device,
     return t2.encode(chunk_t1, in0, in1, out, active)
 
 
-def _slot_k_eff(slot_regs_np):
-    """Host-side effective slot width: last column (across the batch) that
-    any row actually fills, +1. Computed from the numpy batch BEFORE the
-    H2D copy, so it costs no GPU sync — the ListMLE loop bound becomes a
-    plain Python int, keeping the training step graph-capturable (no
-    device->host sync, no data-dependent GPU control flow). Returns 0 when
-    no row fills any slot (all-IGNORE — invalid/mem-op batch)."""
-    nz = np.nonzero((slot_regs_np != AUX_CE_IGNORE).any(axis=0))[0]
-    return int(nz[-1]) + 1 if nz.size else 0
-
-
 def _listmle_loss(scores, slot_regs, K_max, active_f, k_eff=None):
     """Plackett-Luce / ListMLE log-likelihood loss on per-register scores.
 
@@ -1412,8 +1368,8 @@ def _listmle_loss(scores, slot_regs, K_max, active_f, k_eff=None):
     active_f:  (B,) float — chunk validity mask.
     k_eff:     optional host int — iterate only the first k_eff slot columns
                (trailing all-IGNORE columns are a no-op on the loss, so this
-               is exact). Training loops pass it host-computed via
-               _slot_k_eff (sync-free). If None, it's derived on the GPU
+               is exact). The trainer passes a corpus-constant bound
+               (IN_K / OUT_K in train_compressor). If None, it's derived on the GPU
                here — correct but forces a host sync; fine for tests /
                offline diagnostics, not the hot path.
 
@@ -1494,8 +1450,8 @@ def binding_losses(model, T, essence, *, live_in_t, live_out_t, pc_writes_t,
     max_output_slots. Returns a dict of the five scalar losses plus
     `active_f` (the per-row validity mask, for the caller's reuse).
 
-    in_k_eff / out_k_eff: optional host-computed effective slot widths
-    (see _slot_k_eff) forwarded to the ListMLE calls so the slot losses
+    in_k_eff / out_k_eff: optional host-side bounds on the filled slot columns,
+    forwarded to the ListMLE calls so the slot losses
     iterate only filled columns without a GPU sync. Omit them and the
     widths are derived on-device (a host sync — fine off the hot path).
     """
@@ -1549,7 +1505,7 @@ def _mp_worker_main(in_q, out_q, parent_pid, pack, n_slots):
     out_q. EOF signaled by None.
     """
     # `daemon=True` only reaps the worker on a CLEAN parent exit, so a killed
-    # trainer left it running forever. Have the kernel SIGKILL it with the
+    # trainer would leave it running. Have the kernel SIGKILL it with the
     # parent instead, and bail if the parent is already gone.
     try:
         ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
@@ -1629,8 +1585,8 @@ class TrainBatchPrefetcher:
       - Main loop: reads the output queues in the same round-robin order, so
         it sees exactly the stream's batch order whatever the worker count.
 
-    Processes, not threads: the split is GIL-bound Python, and a thread fought
-    the main loop for the GIL. One worker delivered ~240 batches/s, about what
+    Processes, not threads: the split is GIL-bound Python, and a thread contends
+    with the main loop for the GIL. One worker delivered ~240 batches/s, about what
     the GPU step consumes; four deliver about twice that. Spawn (not fork)
     keeps CUDA state out of the workers.
     """

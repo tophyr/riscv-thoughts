@@ -1,4 +1,4 @@
-"""Equivariance is the load-bearing property of the new T1 encoder: a
+"""Equivariance is the load-bearing property of the T1 encoder: a
 register rename must permute the emitted state EXACTLY and leave the
 invariant essence unchanged. These pin that by construction (no training),
 plus the head shapes the binding losses depend on.
@@ -74,7 +74,7 @@ def test_predicted_wiring_is_equivariant():
     """T2 routes off T1's PREDICTED binding. The derived wiring must
     permute EXACTLY under a register rename (argmax/topk of equivariant
     per-slot readouts permute with π; counts are rename-invariant) — this is
-    what keeps the principled T2 exactly equivariant."""
+    what keeps T2 exactly equivariant."""
     from compressor.train import _t1_predicted_wiring
     m = _model()
     R = m.n_regs

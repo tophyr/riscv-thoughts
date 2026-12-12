@@ -1,24 +1,18 @@
-"""Unified training batch.
+"""The training batch, its RVT wire format, and the pipeline that builds it.
 
 A Batch carries chunks (some valid, some invalid) plus their supervision
-targets. Losses see different views of the same batch:
+targets; each loss reads its own fields of the same batch:
 
-  - Reconstruction CE:
-        for c in chunks if c.valid:
-            loss += CE(decode(encode(c.tokens)), c.tokens)
-  - Validity magnitude:
-        for c in chunks:
-            loss += (||encode(c.tokens)|| - (1.0 if c.valid else 0.0)) ** 2
-  - Value prediction: predict every output's value per anchor from the
-    essence and the chunk's input values in canonical role order (out_values /
-    in_roles / in_role_values).
-  - Register-identity aux reads the per-row aux targets (live_in/out masks,
-    slot regs).
+  - validity: the essence's norm against 1 for a valid row, 0 otherwise;
+  - value prediction: every output's value per anchor from the essence and
+    the chunk's input values in canonical role order (out_values / in_roles /
+    in_role_values);
+  - register identity (binding): live_in/out masks, pc_writes, slot regs;
+  - behavioral distance and behaviour anchor: the rf_*, fr_* and nb_* fields.
 
-Storage shape: encoder consumes flat (B, max_tokens) tokens with a
-padding mask, so the binary format stores tokens flatly. Per-instruction
-segmentation isn't preserved across the wire — relabeling happens at
-generation time when the source list[Instruction] is still in hand.
+Tokens travel flat, (B, max_tokens) with lengths, plus per-instruction token
+counts; relabeling happens at generation time, while the source
+list[Instruction] is still in hand.
 """
 
 import itertools
@@ -70,8 +64,8 @@ class BinaryFormat:
               together; a tail of fewer than 4 bytes left in place), then one
               zstd frame (level 3, a 16 MiB window, so a neighbour's record
               can match its row's). Shuffling puts the high bytes of small
-              values and padding into long runs; a batch shrinks about 13x,
-              and the odin link, not generation, caps the remote rate.
+              values and padding into long runs. The network link, not
+              generation, caps a remote generator's rate, so size matters.
     """
 
     _LEN = struct.Struct('<Q')
@@ -100,20 +94,16 @@ class BinaryFormat:
         self.magic = magic
         self.header_fields = list(header_fields)
         self.body_fields = list(body_fields)
-        # Per-field (lo, hi) sanity bounds on the dimension header, checked on
-        # every read (see _check_header_bounds). Structural validation: a torn
-        # or corrupt stream can present a syntactically-valid header with insane
-        # dims, and we must reject it before trusting it to size a read.
+        # Per-field (lo, hi) bounds on the dimension header, checked on every
+        # read: a torn or corrupt stream can present a well-formed header with
+        # insane dims, which must be rejected before they size a read.
         self.header_bounds = dict(header_bounds or {})
         self._header_struct = struct.Struct('<' + 'I' * len(header_fields))
         self._dtype_chars = b''.join(
             f.dtype.char.encode() for f in body_fields)
-        # Per-batch self-describing prefix: magic + dtype signature. There is
-        # no stream header — every batch carries this, which is what lets RVT
-        # streams concatenate/repeat with `cat`. No version field: the format
-        # is singular and global; any change to it is immediate everywhere, so
-        # there is no compatibility to negotiate. The dtype signature still
-        # rejects a schema-mismatched stream (a body-field change shifts it).
+        # No version field: there is one format, and a change to it applies
+        # everywhere at once. The dtype signature still rejects most
+        # schema-mismatched streams (a body-field change shifts it).
         self._prefix_struct = struct.Struct(
             f'<4s{len(self._dtype_chars)}s')
 
@@ -320,16 +310,13 @@ class Batch:
     pc_writes:      np.ndarray   # (B,) bool — pc_explicit flag
     in_slot_regs:   np.ndarray   # (B, MAX_INPUT_SLOTS) int8 — reg or AUX_CE_IGNORE
     out_slot_regs:  np.ndarray   # (B, MAX_OUTPUT_SLOTS) int8
-    # Per output slot, the external input registers it depends on, in the
-    # order the evaluator gathers their values (AUX_CE_IGNORE padded).
-    out_inputs:     np.ndarray   # (B, MAX_OUTPUT_SLOTS, MAX_INPUT_SLOTS) int8
     # The chunk's inputs in canonical role order (`datagen.roles`;
     # AUX_CE_IGNORE padded), and at each anchor state each output's value after
     # the chunk (aligned with out_slot_regs) — the value-prediction target —
     # and the values of those inputs, 0 past the last. Each row is executed
     # from one structured draw placed on its own input registers; these are
-    # everything value prediction reads of that execution. Computed in the
-    # gen workers. OB = B; out_regs_valid marks decodable non-mem rows.
+    # everything value prediction reads of that execution (CLAUDE.md,
+    # invariant 1). OB = B; out_regs_valid marks decodable non-mem rows.
     in_roles:         np.ndarray   # (B, n_positions) int8
     out_values:       np.ndarray   # (OB, n_anchors, max_n_instrs) int32
     in_role_values:   np.ndarray   # (OB, n_anchors, n_positions) int32
@@ -391,8 +378,6 @@ RVT_FORMAT = BinaryFormat(
                   ('B', MAX_INPUT_SLOTS)),
         BodyField('out_slot_regs', np.dtype(np.int8),
                   ('B', MAX_OUTPUT_SLOTS)),
-        BodyField('out_inputs', np.dtype(np.int8),
-                  ('B', MAX_OUTPUT_SLOTS, MAX_INPUT_SLOTS)),
         BodyField('rf_pos', np.dtype(np.int32),
                   ('B', 'n_places', 'n_positions', N_WITNESS)),
         BodyField('rf_pos_zero', np.dtype(np.int64), ('B', 'n_places', 'n_positions')),
@@ -415,8 +400,6 @@ RVT_FORMAT = BinaryFormat(
         BodyField('nb_target', np.dtype(np.float32), ('B', 'n_neighbours')),
         BodyField('nb_valid', np.dtype(np.bool_), ('B', 'n_neighbours')),
     ],
-    # Sanity bounds on the dimension header — reject a torn/corrupt stream
-    # whose dims are garbage before sizing a read off them.
     header_bounds={
         'B': (1, 1_000_000),
         'max_tokens': (1, 100_000),
@@ -444,14 +427,12 @@ class AuxPayload:
     pc_writes: np.ndarray       # (actual_B,) bool
     in_slot_regs: np.ndarray    # (actual_B, MAX_INPUT_SLOTS) int8
     out_slot_regs: np.ndarray   # (actual_B, MAX_OUTPUT_SLOTS) int8
-    out_inputs: np.ndarray      # (actual_B, MAX_OUTPUT_SLOTS, MAX_INPUT_SLOTS) int8
     precomputed: list           # per row, its Precomputed (in_roles, rf_*) or None
 
 
 def _empty_aux(n):
-    """Build an AuxPayload sized for n rows with no behavioral targets
-    (used when callers don't have Precomputed objects available; T2
-    aux losses skip via the AUX_CE_IGNORE sentinel)."""
+    """An AuxPayload for n rows with no targets; the aux losses skip them
+    via the AUX_CE_IGNORE sentinel."""
     return AuxPayload(
         live_in_mask=np.zeros((n, N_REGS), dtype=bool),
         live_out_mask=np.zeros((n, N_REGS), dtype=bool),
@@ -460,15 +441,13 @@ def _empty_aux(n):
                              dtype=np.int8),
         out_slot_regs=np.full((n, MAX_OUTPUT_SLOTS), AUX_CE_IGNORE,
                               dtype=np.int8),
-        out_inputs=np.full((n, MAX_OUTPUT_SLOTS, MAX_INPUT_SLOTS),
-                           AUX_CE_IGNORE, dtype=np.int8),
         precomputed=[None] * n,
     )
 
 
 def _aux_from_precomputeds(precomputeds):
-    """Build an AuxPayload from a list of (Precomputed | None). None
-    entries produce zero-mask / AUX_CE_IGNORE rows."""
+    """An AuxPayload from a list of (Precomputed | None); None rows are
+    zero-mask / AUX_CE_IGNORE."""
     n = len(precomputeds)
     aux = _empty_aux(n)
     for i, pre in enumerate(precomputeds):
@@ -479,7 +458,6 @@ def _aux_from_precomputeds(precomputeds):
         aux.pc_writes[i] = pre.pc_explicit
         aux.in_slot_regs[i] = pre.in_slot_regs
         aux.out_slot_regs[i] = pre.out_slot_regs
-        aux.out_inputs[i] = pre.out_inputs
         aux.precomputed[i] = pre
     return aux
 
@@ -510,19 +488,14 @@ def pack_batch(chunks, *,
 
     chunks:    list[Chunk]
 
-    target_*:  required fixed shape parameters. Arrays are padded out to
-               these exact sizes (raises ValueError on overflow), so every
-               batch in a run shares one shape — otherwise downstream
-               PyTorch caching allocators fragment over training runs of
-               any meaningful length. collect_into_batches derives them
-               from the chunking rule's length cap. Padding rows have
-               valid=False, token_lens=0, instr_lens=0 — naturally zero
-               loss, no special handling needed in training.
+    target_*:  the fixed shape every array is padded to (ValueError on
+               overflow), so every batch of a run shares one shape
+               (CLAUDE.md, invariant 2). Padding rows have valid=False and
+               zero lengths, so they carry zero loss.
 
     aux_payload:
-        Optional AuxPayload of T2 register-identity targets. When
-        None, all aux fields are zero-mask / AUX_CE_IGNORE — T2 aux
-        losses on those rows are skipped via the sentinel.
+        Optional AuxPayload of register-identity targets; None gives every
+        row zero masks / AUX_CE_IGNORE.
 
     neighbours: optional list (one per chunk) of `_neighbour_records`
         blocks, or None — each row's neighbour records and their distance
@@ -541,10 +514,6 @@ def pack_batch(chunks, *,
     ]
     actual_max_n_instrs = max(max(n_instrs_per_chunk, default=0), 1)
 
-    # Fixed output shape: pad the actual data up to the caller-supplied
-    # targets (always set — collect_into_batches derives them from the
-    # rule's length cap). The overflow checks below reject data that
-    # doesn't fit.
     B = target_B
     max_tokens = target_max_tokens
     max_n_instrs = target_max_n_instrs
@@ -609,9 +578,6 @@ def pack_batch(chunks, *,
     in_slot_arr[:actual_B] = aux.in_slot_regs
     out_slot_arr = np.full((B, MAX_OUTPUT_SLOTS), AUX_CE_IGNORE, dtype=np.int8)
     out_slot_arr[:actual_B] = aux.out_slot_regs
-    out_inputs_arr = np.full((B, MAX_OUTPUT_SLOTS, MAX_INPUT_SLOTS),
-                             AUX_CE_IGNORE, dtype=np.int8)
-    out_inputs_arr[:actual_B] = aux.out_inputs
     S = len(placements(P))
     in_roles = np.full((B, P), AUX_CE_IGNORE, dtype=np.int8)
     for i, pre in enumerate(aux.precomputed):
@@ -662,7 +628,6 @@ def pack_batch(chunks, *,
                  pc_writes=pc_writes_arr,
                  in_slot_regs=in_slot_arr,
                  out_slot_regs=out_slot_arr,
-                 out_inputs=out_inputs_arr,
                  **nb,
                  **rf)
 
@@ -821,7 +786,7 @@ def collect_into_batches(chunks_iter, *, batch_size, draw_anchors, aim=None,
     invalid rows + `batch_size - n_invalid` valid rows.
 
     Every rule (single → T1, multi-instr → T2) ships the value targets via
-    build_targets (the T1/T2 unification).
+    build_targets (CLAUDE.md, invariant 3).
 
     draw_anchors(k) supplies k chunks' anchor states — a fresh draw per chunk
     for training, one fixed set for a scoring corpus — and every row's states
@@ -835,14 +800,11 @@ def collect_into_batches(chunks_iter, *, batch_size, draw_anchors, aim=None,
     (`datagen.compare.pair_distance`), for rows only the behaviour anchor
     sees.
 
-    max_chunk_len: maximum number of instructions per chunk under the
-                   chunking rule (the rule's length cap; 1 for 'single').
-                   Required: every emitted batch has identical shape — B,
-                   max_tokens, max_n_instrs all padded to deterministic
-                   upper bounds derived from it. This prevents PyTorch's
-                   caching allocator from fragmenting over a long training
-                   run with stochastically-varying batch shapes, which
-                   leads to OOM.
+    max_chunk_len: the rule's length cap (1 for 'single'). Every batch is
+                   padded to the B, max_tokens and max_n_instrs it implies,
+                   so batch shape never varies: a varying shape fragments
+                   PyTorch's caching allocator into OOM (CLAUDE.md,
+                   invariant 2).
     """
     if invalid_rate > 0 and invalid_provider is None:
         raise ValueError('invalid_rate > 0 requires invalid_provider')
@@ -850,8 +812,6 @@ def collect_into_batches(chunks_iter, *, batch_size, draw_anchors, aim=None,
     n_invalid = int(round(batch_size * invalid_rate))
     n_valid = batch_size - n_invalid
 
-    # Fixed-shape upper bounds derived from max_chunk_len. Length variation
-    # produces smaller actual shapes, which get padded up to these targets.
     target_B = batch_size
     target_max_n_instrs = max_chunk_len
     target_max_tokens = max_chunk_len * MAX_INSTR_TOKENS

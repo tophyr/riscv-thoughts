@@ -1,40 +1,36 @@
-# Phase 16 (IN PROGRESS): the register frame
+# Phase 16: the register frame
 
-**Status: open.** The essence is graded in the register frame: leaves are
-identified by their structural colour in the live dataflow graph with every
-operand role ordered, the essence is pooled over the written slots only, and
-value prediction reads the essence — for each written output, a readout
-network (the evaluator) is handed the essence, a pointer (a one-hot naming
-which of the chunk's distinct outputs to evaluate) and the
-values and colours of the output's inputs
-gathered by register, never the output's own description (RISCV_DESIGN, "GVN",
-"Leaf identity for input registers" and "Value prediction reads the
-essence"). Every equivalence that leaves the live dataflow graph unchanged —
-rename, reordering, dead code — collapses by construction and reads zero on
-every trained model. Without a collapse objective, value prediction from the
-essence is exact at T1 and 99.83% at T2 len=2, and nothing the op-cell has to
-compute collapses (findings 37–39). Collapse is trained with a behavioral
-distance term: every two rows' essence distance is matched to how differently
-they behave at shared witness states, their inputs placed by canonical role,
-an order computed from the function (findings 41 and 43); training anchors
-aimed at each row's boundaries keep value prediction exact under it (finding
-42). The frozen T1, `runs/t1_distance_cosbal_500k`, is exact at held-out
-anchors. A T2 at len=2 over it, trained on partner chunk pairs drawing every
-rewrite with the distance target's chord √(2d) and equivalent pairs averaged
-apart from the rest, collapses every equivalence class tried at vp 99.79%,
-one seed (finding 50); a collapse holds only while its pairs stay in the
-training mix (finding 47), and reaches no equivalence class the mix does not
-draw (finding 53). That target departed from the behaviour it stands for —
-the order outputs were paired in, same-value writes, a spelling-dependent
-bound — and the encoder could not tell an in-place write from a copy
-(finding 51); the code trains toward a target that tracks the ideal
-distance d\* (finding 52), and partner pairs come from the rewrites and from a
-library found by search and proved: the T2 record on it collapses every class
-the probes build, named or not, at vp 99.80% (finding 57), and a family whose
-pairs are held out of the search does not collapse (finding 56). Open:
-equivalences with no single-instruction form, the looser collapse of the
-rewrite classes, a second seed, the binding's wire format, and the learned
-replacement for the colouring.
+**Status: closed; phase 17 builds on it.** The essence is graded in the
+register frame: leaves are identified by their structural colour in the live
+dataflow graph with every operand role ordered, the essence is pooled over
+the written slots only, and value prediction reads the essence — a readout
+network (the evaluator) is handed the essence and the values and colours of
+the chunk's inputs in canonical role order, never an output's own
+description, and predicts every output as a set (RISCV_DESIGN, "Value
+numbering (GVN)", "The colour of an input" and "Value prediction";
+findings 59–61). Every equivalence that leaves the live dataflow graph
+unchanged — rename, reordering, dead code — collapses by construction and
+reads zero on every trained model. Without a collapse objective, value
+prediction from the essence is exact at T1 and 99.83% at T2 len=2, and
+nothing the op-cell has to compute collapses (findings 37–39). This phase
+trains collapse with a pairwise behavioral distance term: every two rows'
+essence distance is matched to how differently they behave at shared witness
+states, their inputs placed by canonical role, an order computed from the
+function (findings 41 and 43); training anchors aimed at each row's
+boundaries keep value prediction exact under it (finding 42). The term pulls
+together only the equivalent pairs a batch holds: a collapse holds only while
+its pairs stay in the training mix (finding 47) and reaches no equivalence
+family the mix does not draw (findings 53 and 56). Its target is the
+register-file distance, which tracks the ideal distance d\* (findings 51 and
+52), and its partner pairs come from rewrites and from equivalences found by
+search and proved (findings 55–57). The phase's best T2 at len=2 (finding
+61: the set evaluator, half its partner pairs searched and proved fresh, 3M
+steps, over the T1 `runs/t1_setvp_500k` of finding 59) collapses every class
+the probes build at vp 99.8965%, one seed. Phase 17 replaces the pairs with
+an absolute behaviour target. Left open by this phase: equivalences with no
+single-instruction form, the looser collapse of the rewrite classes, a second
+seed, the binding's wire format, and the learned replacement for the
+colouring.
 
 Of the runs named below only `runs/t1_distance_cosbal_500k`, finding 50's T2,
 and the runs of findings 54, 56 and 57 are kept, and of the corpus configs only those still in `configs/`; a
@@ -212,8 +208,10 @@ as finding 38's cell, 1M steps at 14 ms/step (3.9 h).
 | aliasing control | 0.0198 | 0.5051 |
 | unrelated chunks | 0.0281 | **0.6901** |
 
-The two vp figures differ by 0.005 points, inside the 0.023-point floor
-between T2s over different T1s (METRICS.md, "Current calibration"). The
+The two vp figures differ by 0.005 points, inside the 0.023-point spread
+between T2s over different T1s measured in the first-read frame (finding 25),
+which is no floor for this frame (METRICS.md, "A difference is only real
+against a measured floor"). The
 unrelated-chunk distance matches the first-read frame's residual-headed 10M
 model (0.67–0.69, finding 35).
 
@@ -297,8 +295,9 @@ register rename shares its key. The arms differ in the collapse term:
 - *InfoNCE + uniformity*: the same plus a term repelling every two rows
   of different keys, log-mean-exp(−2·distance²) (Wang & Isola);
 - *distance*: an MSE between every two rows' essence distance (chord, 0–2) and
-  twice their **behavioral distance** (weight 1.0; the target form in
-  findings 41–48, which findings 48–50 change). The
+  twice their **behavioral distance** (weight 1.0; the target form through
+  finding 48's 1M-step run, which finding 48's resumed arms and findings
+  49–50 change). The
   behavioral distance executes both rows at 64 shared witness states, their
   inputs placed in colour order (finding 43 replaces it with canonical role
   order) so that inputs correspond positionally, and
@@ -1053,7 +1052,7 @@ swaps. A family enters the collapse when its pairs enter the search; with
 every ALU operation searched, every two-to-one equivalence the probes build
 collapses, and the shared vp is unchanged.
 
-**58. On the record T2 the description-ordered pointer agrees on equivalent
+**58. On finding 57's T2 the description-ordered pointer agrees on equivalent
 pairs, and is a discontinuity on near-misses: a small change that swaps two
 outputs' ranks moves the essence about 0.3 further from its target.** Each
 written register's pointer is its rank when the chunk's outputs are ordered
@@ -1220,27 +1219,28 @@ nothing to one change. The dead-code and rename rows carry float noise up to
   file (`datagen/prove.py`), never accepted from sampled states.
 - **The evaluator takes inputs in canonical role order** (finding 43), ties
   between interchangeable inputs by colour.
-- **The frozen T1 is `runs/t1_regfile_500k`** (finding 54): the
-  register-file distance target with Sammon weighting, the evaluator in
-  canonical role order, no immediate head, aimed anchors, the pool reading
-  each written slot's colour.
+- **The frozen T1 is `runs/t1_setvp_500k`** (findings 54 and 59): the
+  register-file distance target with Sammon weighting, the evaluator
+  predicting a set from inputs in canonical role order with no pointer, no
+  immediate head, aimed anchors, the pool reading each written slot's colour.
 - **The distance term matches the chord to √(2d)** (findings 48–50), each
   pair's error weighted by 1 / (target chord + ε), ε the chord of the smallest
   nonzero target — continuous in the target, where findings 49–50 averaged the
   equivalent pairs apart from the rest.
-- **The T2 record is finding 61's cell**: the set evaluator with no pointer,
+- **The phase's best T2 is finding 61's cell**: the set evaluator with no pointer,
   half of every batch partner pairs — half of those rewrites, half searched
   and proved fresh, each drawn at most twice — 3M steps (findings 56, 57, 60
   and 61).
 - **The evaluator predicts a set and nothing ranks the outputs** (findings 58,
   60 and 61): the discontinuity a rank put in the essence is gone, and with
-  3M steps value prediction exceeds the pointer model's.
+  3M steps value prediction exceeds the pointer model's. Of the pointer
+  orders tried, a hash of the spelling flips on equivalent swaps (finding 45)
+  and a projection of each output's description, the better (finding 46),
+  still puts that discontinuity in the essence (finding 58).
 - **Mined pairs are searched and proved per draw**, never taken from a fixed
   library (finding 61).
 - **T2 trains with the distance term on every row and partner chunk pairs**
   (findings 44 and 46).
-- **Pointers are ordered by a fixed projection of each output's description**
-  (finding 46), not by a hash of its spelling.
 - **The partner mix covers every equivalence at once** (finding 47): a
   collapse lapses when its pairs leave the mix.
 

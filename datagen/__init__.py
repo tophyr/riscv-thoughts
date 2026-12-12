@@ -1,19 +1,25 @@
 """Training data generation.
 
-Four modules:
-    datagen.generate    — instruction generation, relabeling,
-                          equivalent pairs for probes, group-collection rules
-    datagen.batch       — Chunk + Batch + RVT format, pack,
-                          target construction, full pipeline
-    datagen.compare     — SSA analysis, anchor execution, aux targets
-    datagen.invalidity  — invalid-window generators (validity training)
+Modules:
+    datagen.generate      — instruction generation, relabeling,
+                            equivalent pairs for probes, group-collection rules
+    datagen.batch         — Chunk + Batch + RVT format, pack,
+                            target construction, full pipeline
+    datagen.compare       — SSA analysis, anchor execution, aux targets
+    datagen.invalidity    — invalid-window generators (validity training)
+    datagen.roles         — canonical input-role order
+    datagen.signature     — the dataflow colouring oracle
+    datagen.aim           — anchor states aimed at a chunk's boundaries
+    datagen.anchor_states — the behaviour anchor's fresh, weighted states
+    datagen.knownbits     — known bits and the per-column distance
+    datagen.ideal         — the reference behavioral distance d*
+    datagen.__main__      — the `python -m datagen` generator tool
 
-This package facade is the public API: external consumers (compressor,
-scripts) import from `datagen` directly. The submodules and their
-private helpers are the internal surface, used by tests and by each
-other. One binary format (RVT) carries the batch (chunks + row-outputs
-value-prediction targets + register-identity aux); the pipeline tools
-auto-detect via the format magic.
+This package facade is the public API for the compressor and scripts;
+the submodules and their private helpers are used by tests, probes and
+each other. One binary format (RVT) carries the batch (chunks,
+value-prediction targets, register-identity aux); the pipeline tools
+auto-detect it by its magic.
 """
 
 from .generate import (

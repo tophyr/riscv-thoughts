@@ -1,25 +1,23 @@
 """Synthesis primitives: random instructions, equivalence-preserving
-transforms, curated equivalence classes, and instruction-stream
-collection rules.
-
-Three kinds of "synthesis" live here, layered:
+transforms, curated equivalence classes, corpus augmentations, and
+instruction-stream collection rules.
 
   Atoms — `random_instruction` (parameterized by an opcode-category
-    distribution) and the related immediate/register helpers.
+    distribution, the config) and the immediate/register helpers.
 
-  Transforms — `relabel` (equivalence-preserving register permutation)
-    and the manifest of curated equivalence classes (XOR x,x ≡ ADDI x,0,0,
-    commutativity, etc.). Both produce equivalent variants of a chunk.
+  Transforms — `relabel` (equivalence-preserving register permutation),
+    the MANIFEST of curated equivalence classes (XOR x,x ≡ ADDI x,0,0,
+    commutativity, etc.) and the partner pairs drawn from it
+    (`sample_partner_pair`, `sample_chunk_partner_pair`) for probes and tests.
 
-  Collection — `collect_groups(instr_iter, termination_rule)` walks an
-    instruction iterable and emits groups whenever the rule fires.
-    Termination rules are first-class composable predicates:
-    `single()`, `until_branch()`, `until_transformation()`,
-    `length_cap(n)`, and `either(*rules)`.
+  Augmentations — `chain_group`, `degenerate_operands`, `degenerate_chunk`
+    reshape training chunks; `neighbour_edits` makes the behaviour anchor's
+    near neighbours. None of them names an equivalence.
 
-The same `collect_groups` function services both T1 single-instruction
-batching (`single()`), T2 chunk extraction (`until_transformation()
-| length_cap(n)`), and any future grouping rule.
+  Collection — `collect_groups(instr_iter, rule)` cuts an instruction stream
+    into groups whenever a composable termination rule fires: `single()`
+    (T1), `until_branch()`, `until_transformation()`, `length_cap(n)`,
+    `either(*rules)`.
 """
 
 import json
@@ -77,8 +75,7 @@ def _random_jal_offset(rng):
 def _make_instruction(rng, opcode, rd=None, rs1=None, rs2=None, imm=None,
                       dest_regs=None):
     """Build an instruction with the given opcode, filling unspecified
-    operands with random valid values. Single point of truth for
-    instruction construction — all generators below call this.
+    operands with random valid values.
 
     dest_regs: pool the random destination register (rd) is drawn from;
     defaults to _DEST_REGS (x0 included). Pass range(1,32) to exclude
@@ -975,7 +972,7 @@ def degenerate_chunk(group, rng):
 # A neighbour's immediate moves by a magnitude from one octave of 1..2047,
 # the octaves taken in turn; a quarter of them land on the octave's power of
 # two, which flips one bit of the constant and which Φ's bitwise per-state
-# features otherwise read as near (EXPERIMENT_LOG, "The behaviour anchor").
+# features otherwise read as near (EXPERIMENT_LOG, phase 17).
 _NEIGHBOUR_OCTAVES = 11
 _NEIGHBOUR_POW2 = 0.25
 _NEIGHBOUR_SHIFTS = (1, 2, 3, 4, 8, 16)
@@ -1050,9 +1047,9 @@ def chain_group(group, rng):
     sources drawn uniformly, only ~4.7% of two-instruction chunks have the
     second reading the first's destination, and the sub-populations that
     combine composition with an immediate are rarer still — the cells that
-    carry most of T2's value-prediction error (EXPERIMENT_LOG, "T2
-    faithfulness"). This makes composition explicit so that population can be
-    supervised at a usable density.
+    carry most of T2's value-prediction error (EXPERIMENT_LOG, phase 15). This
+    makes composition explicit so that population is supervised at a usable
+    density.
 
     Only ONE source operand of each later instruction is rewritten, to its
     predecessor's destination register. The opcode of every instruction is
@@ -1070,7 +1067,6 @@ def chain_group(group, rng):
             out.append(instr)
             continue
         args = list(instr.args)
-        # which positions are source REGISTERS for this opcode
         src_pos = _src_arg_positions(instr.opcode)
         if not src_pos:
             out.append(instr)
@@ -1105,11 +1101,8 @@ def collect_groups(instr_iter, rule):
     that triggers termination IS included in its group. Any leftover
     instructions at the end become a final tail group.
 
-    `instr_iter` is typically an infinite random stream, so `rule` MUST
-    impose a finite length bound or a group could grow forever. We refuse
-    a rule whose `rule.max_len` is None — for an `either(...)` composition
-    that is exactly the set-membership check that the rule set contains a
-    cap (length_cap)."""
+    `instr_iter` is typically an infinite random stream, so a rule with no
+    length cap (`rule.max_len` None) is refused: a group could grow forever."""
     if rule.max_len is None:
         raise ValueError(
             'Termination rule is unbounded (no length cap); it can build '

@@ -2,9 +2,9 @@
 
 Wraps TinyFive for the actual instruction logic, with overrides for
 numpy int32/uint32 boundary issues in newer numpy versions. TinyFive
-is used as a state container (registers, memory, PC) and for the ~17
-instructions whose computations stay within numpy's type ranges. The
-remaining ~20 instructions are overridden in the dispatch table.
+is used as a state container (registers, memory, PC) and for the 18
+instructions whose computations stay within numpy's type ranges; the
+other 19 are overridden in the dispatch table (`_build_dispatch`).
 """
 
 import warnings
@@ -303,15 +303,12 @@ def run(
     else:
         m, dispatch = make_ctx()
 
-    # Registers.
     if regs is not None:
         m.x[:] = np.asarray(regs, dtype=np.int32)
         m.x[0] = 0
 
-    # PC.
     m.pc[0] = pc & 0xFFFFFFFF
 
-    # Memory.
     if mem is None:
         mem = SparseMemory()
         if rng is not None:

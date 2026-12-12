@@ -15,12 +15,9 @@
 # Worker split (REMOTE_GEN / LOCAL_GEN) sets the gen mix ratio, not the
 # total (which --count fixes). LOCAL_GEN defaults to 0: when this stream
 # feeds a local GPU trainer, local datagen workers contend with the
-# trainer's per-step H2D prep and starve the GPU (measured: ~54% util /
-# 16.6ms/step with local gen, vs ~90% / 9ms with ALL generation on odin).
-# Offloading every worker to odin is therefore the default, and is what
-# makes this the natural front-end for a real training run. For a pure
-# on-disk corpus with no local trainer, set LOCAL_GEN>0 to use local
-# cores too.
+# trainer's per-step host-to-device prep and starve the GPU, so every worker
+# runs on odin, the remote machine. For a pure on-disk corpus with no local
+# trainer, set LOCAL_GEN>0 to use local cores too.
 #
 # This is a personal aid for Chris Sarbora's setup; treat it as an
 # example pattern rather than a turnkey tool.
@@ -35,7 +32,8 @@
 #   RULE            (default 'single' — single-instruction chunks)
 #   CONFIG          (REQUIRED — the corpus config. A corpus is defined by
 #                    that one file: opcode mix, exclude_x0_dest, and the
-#                    invalidity / chain / partners / aim blocks. There is no
+#                    invalidity / chain / degenerate / aim / neighbours
+#                    blocks. There is no
 #                    default and no env override for any rate, so the file a
 #                    run names is the whole corpus definition and
 #                    scripts/record_corpus.py can copy it into the run dir.)
@@ -63,7 +61,7 @@ LOCAL_GEN=${LOCAL_GEN:-0}
 PORT=${PORT:-6464}
 
 REMOTE=chrissarbora@odin
-# The remote is expected to have a usable Python venv with numpy + scipy
+# The remote is expected to have a Python venv with numpy and zstandard
 # already installed at this path. The Python *sources* are shipped
 # per-run (below), so the remote does not need an in-sync checkout.
 REMOTE_PYTHON='$HOME/Projects/riscv-thoughts/.venv/bin/python'
@@ -109,9 +107,9 @@ tar -czf - --exclude='__pycache__' --exclude='*.pyc' --exclude='tests' --exclude
   | ssh ${REMOTE} "tar -xzf - -C ${REMOTE_DIR}" \
   || { echo "ERROR: failed to ship sources" >&2; exit 1; }
 
-# Spawn the remote 48-worker pool. datagen forks the workers and
-# interleaves their output over netcat to us. Generation is infinite;
-# the local --count bound (below) drives shutdown.
+# Spawn the remote pool of REMOTE_GEN workers; its datagen interleaves their
+# output over netcat to us. Generation is infinite; the local --count bound
+# (below) drives shutdown.
 ssh ${REMOTE} "bash ${REMOTE_DIR}/scripts/multinode_remote.sh \
     ${REMOTE_DIR} ${REMOTE_PYTHON} ${PORT} \
     --gen-count ${REMOTE_GEN} \

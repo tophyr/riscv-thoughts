@@ -6,13 +6,13 @@ the behavioral distance term.
 CLI shell over compressor.train.train_encoder; saves encoder.pt +
 hparams.json + losses.json into a run directory.
 
-Usage (the frozen T1's command):
-    python -m datagen --rule single --batch-size 384 --n-states 8 \\
-        --config configs/instr_alu_writers_degen025_aim050.json \\
-        --count 500000 \\
+Usage (the settings of the frozen T1, runs/t1_anchor_nb16_s256_b128):
+    python -m datagen --rule single --batch-size 128 --n-states 8 \\
+        --config configs/instr_alu_writers_degen025_aim050_nb16.json \\
+        --count 1500000 \\
       | train_encoder.py --d-model 128 --n-heads 4 --n-layers 2 \\
         --d-out 64 --max-window 32 --vp-head-depth 3 --distance-weight 1.0 --anchor-weight 1.0 \\
-        --n-steps 500000 --out-dir "$OUT"
+        --lr 1.73e-4 --n-steps 1500000 --out-dir "$OUT"
 """
 
 import argparse
@@ -69,14 +69,15 @@ def main():
     p.add_argument('--out-slot-weight', type=float, default=0.1,
                    help='ListMLE on the output-slot register ordering.')
     p.add_argument('--value-predict-weight', type=float, default=1.0,
-                   help='value prediction read from the essence: each '
-                        "output's value from the essence, the output's "
-                        "pointer and its inputs' values. The anchor states "
-                        'ride in each batch.')
+                   help='value prediction read from the essence: every '
+                        "output's value, predicted as a set from the essence "
+                        "and the values of the chunk's inputs in canonical "
+                        'role order, which ride in each batch.')
     p.add_argument('--anchor-weight', type=float, default=0.0,
                    help='squared chord between each row\'s essence and the '
-                        'behaviour anchor: a learned function of its register '
-                        'file at the witness states, pooled over placements.')
+                        'behaviour anchor Φ: a learned function of what the '
+                        'chunk does, averaged over anchor states drawn fresh '
+                        'for each row. With it on, the distance term grades Φ.')
     p.add_argument('--distance-weight', type=float, default=0.0,
                    help='MSE between every two rows\' essence distance and '
                         'their behavioral distance at shared witness states '
@@ -88,9 +89,8 @@ def main():
                         'numerically-close values ordered.')
     p.add_argument('--no-compile', action='store_true',
                    help='Disable torch.compile (CUDA-graph) of the train '
-                        'step. Compile is on by default (~2x faster, ~80%% '
-                        'GPU util); disable for a bit-faithful eager run or '
-                        'fast-start short runs.')
+                        'step. Compile is on by default; disable for a '
+                        'bit-faithful eager run or fast-start short runs.')
 
     args = p.parse_args()
 

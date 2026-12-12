@@ -31,9 +31,9 @@ pub struct SSAGraph {
     pub input_regs: Vec<u8>,
     /// Regular phys reg → SSA id of its INPUT leaf.
     pub input_node_id: [Option<u32>; N_REGS],
-    /// (reg, ssa_id) for each register modified by the chunk. Order preserves
-    /// the iteration order of `current` in the Python impl, which uses dict
-    /// insertion order — that's the order regs were first read or written.
+    /// (reg, ssa_id) for each register modified by the chunk, in register
+    /// order (PC_REG, MEM_REG last). Python's `to_ssa` orders by first touch
+    /// instead; consumers sort where order matters.
     pub output_versions: Vec<(u8, u32)>,
 }
 
@@ -47,7 +47,7 @@ impl SSAGraph {
 struct Builder {
     g: SSAGraph,
     /// phys reg → current SSA id (the most recent value of that register).
-    current: [Option<u32>; 36],     // 0..33 actual, padding to power-of-two-ish
+    current: [Option<u32>; 36],     // indexed 0..=MEM_REG
     /// phys reg → first-read leaf id (regular + PC/MEM). Used to detect
     /// "modified" outputs (final id differs from initial-leaf id).
     initial_id: [Option<u32>; 36],
@@ -192,32 +192,11 @@ pub fn to_ssa(instrs: &[Instruction]) -> Result<SSAGraph, DatagenError> {
         }
     }
 
-    // Outputs: any slot whose final SSA id differs from its initial-leaf id
-    // (or which never had an initial leaf — written without first being read).
-    // x0 never counts. Iterate registers in their *first-touched* order to
-    // match the Python dict iteration order. We need a separate vec because
-    // current/initial_id are dense arrays.
-    //
-    // Python iterates `current.items()` in insertion order, where insertion
-    // happens in `read` (for non-x0 first reads of regular regs / PC / MEM)
-    // and `write` (only updates existing key in current). x0 is inserted
-    // first explicitly. We emulate that by tracking insertion order.
-    //
-    // The Python output_versions is a dict, so output ordering isn't
-    // semantically meaningful — but we preserve it for downstream
-    // consumers that may iterate.
-    //
-    // We emit (reg, id) in the same insertion order seen by the builder.
+    // Outputs: every register (x0 excepted) whose final SSA id is not its own
+    // input leaf, including one written without being read.
     let mut seen: Vec<u8> = Vec::new();
     let mut seen_mask = [false; 36];
-    // x0 was inserted first explicitly.
     seen.push(0); seen_mask[0] = true;
-    // The remaining insertion order follows the order regs were first
-    // touched via read() — which is exactly the order they appear in
-    // input_regs (for regular regs), interleaved with reads of PC_REG/MEM_REG.
-    // For now, the order of output_versions doesn't drive correctness in any
-    // hot consumer (Python sorts where it matters), so we just iterate all
-    // possible regs and emit those that qualify.
     for r in 0u8..=33 {
         if r == 0 { continue; }
         let cur = b.current[r as usize];
@@ -227,7 +206,7 @@ pub fn to_ssa(instrs: &[Instruction]) -> Result<SSAGraph, DatagenError> {
             if init == cur_id { continue; }
         }
         b.g.output_versions.push((r, cur_id));
-        let _ = &seen;       // silence
+        let _ = &seen;
         let _ = &seen_mask;
     }
     Ok(b.g)

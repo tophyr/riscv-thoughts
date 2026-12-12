@@ -56,8 +56,8 @@ operations meaningful and efficient.
 
 Expression is the act of searching for a token sequence that
 compresses back to a given thought — "lowering" the thought into
-something a human or another system can consume. This is the
-decoder's job, separate from thinking.
+something a human or another system can consume. This is the job of a
+*decoder*, a separate component from the one that thinks.
 
 The compression defines what a thought means. Operations on thoughts
 are thinking. The search from a thought back to tokens is expression.
@@ -86,8 +86,9 @@ which should be preserved:
   Preserve them."
 - Paraphrases as positives: "word choice and syntax are surface form.
   Collapse them."
-- QA-contradiction discrimination: "the specific fact this question
-  targets is content. Preserve it."
+- A passage against one that contradicts the fact a question asks
+  about: "the specific fact this question targets is content. Preserve
+  it."
 
 The compressor doesn't encode meaning into the point. It encodes a
 *criterion for semantic equivalence* — a deterministic test that any
@@ -115,9 +116,9 @@ compositions *don't mean anything*. Something has to distinguish
 a valid-thought region from the rest of the space.
 
 The choice made here, starting at the first tier (T1): valid thoughts
-live near the surface of the unit ball (`||T1|| ≈ 1`); invalid inputs — partial data,
-spanning-boundary data, corrupted data, degenerate compositions —
-collapse toward the origin (`||T1|| ≈ 0`). Magnitude is validity.
+live near the surface of the unit ball (`||T1|| ≈ 1`); invalid inputs — a
+fragment of a valid input, data that straddles two inputs, corrupted data,
+degenerate compositions — collapse toward the origin (`||T1|| ≈ 0`). Magnitude is validity.
 Direction is semantics. The origin is the "not-a-thought" point:
 not a zero-meaning thought, but the absence of one.
 
@@ -162,21 +163,22 @@ The core claim says a thought is a point. That is true of the part
 that carries meaning, but it is not the whole of what a compressor
 emits. Every tier emits a **pair**: an *essence* and a *binding*.
 
-The essence is the thought — a vector saying what this unit
-computes, invariant to how its operands happen to be named. The
+The essence is the thought — a vector saying what the *unit* a tier
+compresses (one instruction, a chunk of them, a sentence) computes,
+invariant to how its operands happen to be named. The
 binding is the interface — which entities fill which roles, as
 references into the surrounding context. In the RISC-V testbed the
 essence is invariant to register renaming, and the binding carries
 the register identities: which register feeds each operand role and
-which receives each result — a graph between inputs and outputs, not
-a list, because the order the instructions happen to be written in
-is not part of what the unit computes.
+which receives each result. Its natural form is a graph between inputs
+and outputs, not a list, because the order the instructions happen to be
+written in is not part of what the unit computes.
 
 The division is the one intuition already supplies. "Sorting" as a
 concept does not include which array is being sorted; that belongs
 to the call site, not to the idea. Two programs that sort should
-land on the same point on the Sort axis whether they sort `xs` or
-`ys`, in registers or on the stack. The essence is what must
+land on the same point whether they sort `xs` or `ys`, in registers
+or on the stack. The essence is what must
 collapse; the binding is what must be kept out of it.
 
 This is not bookkeeping — it is what makes the equivalence criterion
@@ -184,22 +186,19 @@ sharp. If operand identity leaked into the essence, two programs
 computing the same function over different registers could never
 compress to the same point, and "same meaning iff same point" would
 be false for trivial reasons. Holding identity in a separate channel
-is what lets the point mean only the meaning. Operationally the
-project already takes this position: equivalence collapse, value
-numbering, and every faithfulness metric are computed on essence
-distances alone.
+is what lets the point mean only the meaning.
 
 ### What follows from the thought being half of a pair
 
 - **Thought arithmetic is defined on the essence only.** Adding,
   subtracting, and interpolating are operations on the essence
-  vector. There is no corresponding operation on a binding — role
-  assignments are discrete references, and the group that permutes
-  them is non-abelian, so it has no additive shadow to exploit.
-  An additive objective trained for it gives held-out consistency at
-  the random baseline (EXPERIMENT_LOG, "Pairwise behavioral
-  geometry"), which is why the symmetry is built into the
-  architecture rather than trained into a flat vector.
+  vector. There is no corresponding operation on a binding. Role
+  assignments are discrete references, and changing which entity fills
+  which role is a reshuffling — a permutation — which adding a vector
+  cannot represent: reshuffling twice in different orders can give
+  different results, and adding vectors never does. A compressor that
+  must respect renaming has to build that symmetry into its structure
+  rather than learn it as an offset (RISCV_DESIGN.md shows how).
 
 - **The hierarchy carries a vector space plus a graph.** T_(n+1)
   cannot consume a bare essence; it needs the binding to know how
@@ -214,8 +213,8 @@ distances alone.
   defect; it is the non-determinism described in "Decompression Is
   Non-Deterministic," located precisely. A decoder handed only an
   essence is being asked which of several equally faithful
-  lowerings to produce, which is why decode-back is harder than
-  the discriminative direction.
+  lowerings to produce, which is why decoding is harder than
+  compressing.
 
 - **The binding is what makes composition determinate.** Two
   well-formed thoughts do not determine their combination.
@@ -257,17 +256,16 @@ is necessarily provisional and probably wrong in interesting
 ways. It's the kind of question whose right answer might only
 be visible from a vantage point we don't yet have.
 
-**(B) "Can a recursive streaming encoder build a smooth-geometry
-arithmetic-capable single-point representation of a token
-string?"** — An engineering question with a yes/no answer.
+**(B) "Can a stack of learned compressors, each built only on what
+the one below emitted, turn a token sequence into a single point in a
+space smooth enough to support arithmetic?"** — An engineering question with a yes/no answer.
 Testable. Either the machinery works at level n+1 the way it
 works at level n, or it doesn't.
 
 These are different questions, and the work in this project is
 overwhelmingly about (B). When we declare a unit definition at
-some level — "a T1 thought is one complete RV32I instruction; a
-T2 thought is a register-state transformation block terminated
-by a memory or control-flow op" — that *feels* like answering
+some level — "a T1 thought is one RISC-V instruction; a T2
+thought is a short chunk of them" — that *feels* like answering
 (A), but it isn't. We're picking benchmarks for the method, not
 declarations about cognition.
 
@@ -282,8 +280,9 @@ didn't pick.
 This implies a staged relationship between (B) and (A):
 
 **Stage 1 — prescribed boundaries.** Pick concrete unit definitions at each level.
-Test that the recursive shift-reduce / magnitude-as-validity
-machinery works at those levels. Heavy-handed unit definitions
+Test that the recursive machinery — each level compressing only
+what the level below emitted, magnitude carrying validity — works
+at those levels. Heavy-handed unit definitions
 are appropriate here because we're benchmarking, not making
 ontological claims.
 
@@ -343,14 +342,15 @@ near the target. At a vocabulary of 128K tokens, even the first step
 is intractable.
 
 The proposer must be informed by the target. Practically: a model with
-a trained adapter (cross-attention, prefix projection, or similar) that
-takes the compressed point and injects it as conditioning. The model
+a trained adapter that takes the compressed point and feeds it into the
+model's attention as extra context (cross-attention, or a learned prefix
+of vectors placed before the tokens), conditioning what it generates. The model
 provides structural competence — grammar, valid syntax, vocabulary. The
 adapter provides steering toward the target.
 
 The same search-and-propose mechanism applies at every level of the
 hierarchy. Lowering from T2 to T1 uses the same architecture as
-lowering from T1 to T0. The only thing that changes at the bottom
+lowering from T1 to T0, the tokens themselves. The only thing that changes at the bottom
 level is that the final output must discretize into a finite token
 vocabulary.
 
@@ -364,9 +364,10 @@ shape, which is badly matched to what the search actually needs.
 
 The problem: left-to-right generation starts with the least informative
 tokens. "The Kingdom of Tethra..." — "The" carries zero bits about the
-thought. "Tethra" carries a lot. The early beam steps navigate a
-completely flat scoring landscape where nothing distinguishes any
-candidate.
+thought. "Tethra" carries a lot. A beam search — which keeps the best
+few partial candidates at each step and extends only those — spends its
+early steps on a completely flat scoring landscape where nothing
+distinguishes any candidate.
 
 Content-first generation is more natural: produce the highest-
 information tokens first, then fill in gaps. This mirrors human language
@@ -509,9 +510,9 @@ proposes them; validity constraints (grammar in natural language,
 instruction-set rules in machine code) filter the proposals.
 
 This is the same constraint at every level. Natural language tokens must
-form grammatical sentences. Instructions must have valid opcodes,
-register numbers, and immediate ranges. Instruction sequences must
-respect encoding constraints. The valid lowerings are always a discrete
+form grammatical sentences. Instructions must name a real operation, real
+registers and constants in range. Instruction sequences must be
+well-formed programs. The valid lowerings are always a discrete
 subset of the continuous space, and the decoder always searches for the
 nearest one.
 
@@ -614,8 +615,8 @@ decoder cleverness will rescue it. If it does, any competent decoder
 can exploit it. So the first thing to validate is the compressor
 itself — and that can be done without generating a single token:
 
-- **QA-contradiction discrimination**: does the compressed point
-  distinguish facts?
+- **Contradiction discrimination**: does the compressed point tell
+  apart two passages that disagree on a fact?
 - **Cross-lingual retrieval**: do translations compress to the same
   point?
 - **Geometric properties**: interpolation coherence, analogy arithmetic,
@@ -722,7 +723,8 @@ is expression. Verification is free.
 Next-Concept Modeling (NCM; Kumbong, Khare et al., Stanford Hazy Research,
 arXiv:2610.14162, 2026) is the nearest published system to the expression
 half of this framework. A multiscale residual vector-quantized autoencoder
-turns a text sequence into a hierarchy of discrete code levels, from one code
+(a network that encodes its input as a stack of discrete codes, each level
+refining the one above) turns a text sequence into a hierarchy of code levels, from one code
 for the whole sequence up to one code per token; a transformer then generates
 the levels coarse to fine, predicting every code within a level in parallel.
 The autoencoder is frozen before the generator trains on its codes.
@@ -736,7 +738,8 @@ What it realizes of this framework:
   defines "concept" as only the information the coarse levels carry, the
   stance taken in "The Hierarchy Is Search Acceleration".
 - **A lower stage frozen before the upper stage trains on its emission** —
-  the tier contract's discipline.
+  the discipline that each tier is built only from what the tier below
+  emitted.
 
 What it lacks, and why it is not a thought-compressor in this document's sense:
 
@@ -747,11 +750,12 @@ What it lacks, and why it is not a thought-compressor in this document's sense:
   hierarchy decodes to degenerate text with no signal that it is not yet a
   thought. There is no counterpart to magnitude-as-validity.
 - **No verification.** Candidates are selected by agreement among samples
-  (minimum Bayes risk decoding), never by re-encoding a candidate and comparing
+  (minimum Bayes risk decoding: the candidate the others most resemble),
+  never by re-encoding a candidate and comparing
   it to the target. The encoder that would make verification free exists and
   is not used for it.
-- **No binding problem.** The levels are additive residuals on a fixed
-  positional grid, so position is the binding and composition by vector sum
+- **No binding problem.** The levels add up position by position on a fixed
+  grid of token positions, so position is the binding and composition by vector sum
   works. Any domain where the entities a unit ranges over can be renamed needs
   the explicit binding channel of "The Thought and Its Interface".
 

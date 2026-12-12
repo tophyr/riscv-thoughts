@@ -3,8 +3,8 @@
 Executes B instructions in parallel on GPU. No Python loops over
 instructions — everything is torch.where cascades on (B,) tensors.
 
-Covers all ALU, branch, jump, and upper-immediate instructions.
-LOAD/STORE are not yet supported (return data_val=0).
+Covers all 37 RV32I opcodes. There is no memory: a load reads bytes
+hashed from the address, and a store returns the value it would store.
 
 Usage:
     op, rd, rs1, rs2, imm = instructions_to_tensors(instrs, device)
@@ -154,8 +154,8 @@ def batch_execute(op, rd, rs1, rs2, imm, regs, pc):
 
     # --- LOADs: hash-based deterministic memory ---
     # Each byte at address a = ((a * 2654435761) >> 16) & 0xFF.
-    # Deterministic: original and decoded instructions reading the
-    # same address get the same value. No memory allocation needed.
+    # Deterministic in the address, so two instructions loading the same
+    # address agree without any memory being allocated.
     load_addr = ((src1 + imm).to(torch.int64)) & 0xFFFFFFFF
     _HASH_C = 2654435761
     b0 = ((load_addr * _HASH_C) >> 16) & 0xFF
@@ -274,8 +274,8 @@ def instructions_to_tensors(instrs, device='cpu'):
         elif instr.opcode == 'JALR':
             rd_arr[i], rs1_arr[i], imm_arr[i] = a[0], a[1], a[2]
 
-    # Clamp register indices to [0, 31] for safety (decoded
-    # instructions from REINFORCE may have unexpected values).
+    # Clamp register indices to [0, 31]: Instruction does not range-check
+    # its args, and an out-of-range index would fault the gather.
     rd_arr  = np.clip(rd_arr, 0, 31)
     rs1_arr = np.clip(rs1_arr, 0, 31)
     rs2_arr = np.clip(rs2_arr, 0, 31)

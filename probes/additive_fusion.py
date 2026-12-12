@@ -8,8 +8,7 @@ them to the same essence.
 
 This is a direct measurement: build the pairs, encode them, take the distance.
 No fitted readout, so nothing here depends on a probe's capacity or on how many
-rows a group got — the failure mode that made every earlier attempt at this
-question disagree with itself.
+rows a group got.
 
 Both instructions write the SAME register, so the final state holds one slot
 carrying `rs1 + (imm1+imm2)` and nothing else; the intermediate is overwritten
