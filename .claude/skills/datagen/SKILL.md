@@ -401,7 +401,7 @@ corpus"). Validation: `validate_distribution` (`datagen/generate.py`); the
 accepted non-opcode keys are `_CONFIG_EXTRA_KEYS` and an unknown key is a hard
 error.
 
-Six configs exist. Add one when a run needs a corpus none of them describes,
+Seven configs exist. Add one when a run needs a corpus none of them describes,
 and delete it once nothing runs it — an unused config is a corpus nobody can
 attribute a result to.
 
@@ -447,6 +447,17 @@ attribute a result to.
   the rest move an immediate by a magnitude stratified over the octaves of
   1..2047, a quarter of those exact powers of two; a comparison's threshold
   is never moved. A chunk with no movable immediate gets only register edits.
+- `instr_alu_writers_chain010_degen025_aim050_nb16_imm080_repeat060.json` —
+  T2's training corpus made dense in independent immediate-instruction pairs,
+  the corpus of the 1M-step fine-tune from the 3M T2 (EXPERIMENT_LOG, "The
+  behaviour anchor", findings 84 and 85): immediate instructions at
+  0.8 of the opcode mix, and `repeat: {rate: 0.6}`, which gives that fraction
+  of chunks a later instruction with an earlier one's opcode when the two
+  share a format, keeping its registers and immediate
+  (`datagen.generate.repeat_group`). Two independent instructions of one
+  opcode tie on every structural colour, so only their constants tell their
+  results apart; a uniform draw makes 2.2% of chunks such an immediate pair,
+  this corpus 17.4%. Register-register pairs fall to 3.3% of chunks.
 - `instr_alu_writers_chain100.json` — **a scoring corpus for composed slots,
   never trained on.** The writers corpus at `chain.rate` 1.0, so every
   two-instruction chunk's second instruction reads the first's result. A

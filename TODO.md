@@ -77,14 +77,14 @@ pulls inequivalent chunks together is a worse failure than loose collapse
    equivalent pair in training (Mission's table). Its aliasing control and how
    finely it separates comparison thresholds are task 1.
 
-3. **Exact vp and collapse at len=4, then len=8** (task 2). A dead
+3. **Exact vp and collapse at len=4, then len=8** (task 3). A dead
    instruction's reads change the input list of about 16% of len=4 and 47% of
    len=8 chunks (EXPERIMENT_LOG, "T2 faithfulness", finding 13); they belong to
    the binding and are kept out of the essence at every length.
 
 4. **Beyond the current instructions.** Everything above uses ALU
    instructions that write a register other than `x0`, all valid. Then:
-   instructions that write no register (task 3), the PC and branches, memory,
+   instructions that write no register (task 4), the PC and branches, memory,
    and longer, less regular chunks.
 
 5. **T3.** Sequences of T2 chunks. T3 is the first tier that must combine
@@ -97,10 +97,21 @@ pulls inequivalent chunks together is a worse failure than loose collapse
 
 ## Open tasks
 
-In order. Tasks 1 and 2 are needed for the first complete result
-(milestone 3).
+In order, though tasks 1 and 2 are independent and can run side by side.
+Tasks 1 to 3 are needed for the first complete result (milestone 3).
 
-### 1. Φ as the space: an expectation over fresh states, calibrated at short range
+**What a run costs.** A T2 step takes about 15 ms on the GPU (about half of
+it Φ), so 3M steps take about 12½ hours; a T1 step about 6 ms. Data comes
+from 96 generator workers on a second machine (odin), which in steady state
+supply about 75 T2 or 175 T1 batches a second against the 66 and 167 the
+steps use, with every core busy and the gigabit link to it near its limit of
+about 100 MB/s. A faster step needs cheaper generation and fewer bytes per
+batch, or generation on the training machine. The Python left in generating
+a batch is mostly drawing and aiming its input states
+(`datagen/anchor_states.py`, `datagen/aim.py`), about a quarter of a T2
+batch's time.
+
+### 1. Φ's distances: the aliasing control, powers of two, thresholds
 
 **The goal, as the project owner put it:** a representation of "what does
 this graph compute" that links every instance of one function — every
@@ -118,52 +129,30 @@ of input states. A record at fixed states gives every function that agrees on
 them one target and makes a comparison's threshold move in steps
 (EXPERIMENT_LOG, "The behaviour anchor", finding 70).
 
-**The design** (RISCV_DESIGN, "Collapse"; finding 80): Φ averages, over 256
-input states drawn fresh for each chunk and importance-weighted, a learned
-encoding of each state's outputs against its inputs. The distance regression
-acts on Φ only, as two averages: every two chunks of a batch (long range),
-and each chunk against its 16 neighbours (short range). The same evaluator
-decodes Φ's point and the essence, and the essence is shaped by the anchor
-and vp alone. The frozen T1 is `runs/t1_anchor_nb16_s256_b128`; the run
-settings are the `datagen` skill's commands and `scripts/run_t2.sh`'s
-defaults.
+Φ's design is RISCV_DESIGN's "Collapse" (finding 80). The frozen T1 is
+`runs/t1_anchor_nb16_s256_b128`; the run settings are the `datagen` skill's
+commands and `scripts/run_t2.sh`'s defaults. The T2 over it at 3M steps
+(`runs/t2_len2_d512_b128_s3000000_dep4_vp12_pool16_dist1.0_anchor1.0_nb16_s256_alu_writers_chain010_degen025_aim050`,
+`ckpt_3m`) collapses every probed kind against its near-miss — the folds at
+0.13–0.29 against 0.50–0.85, the rest at 0.05–0.14 — with the binding exact,
+and its essence sits 0.097 from Φ's point on randomly drawn chunks, against
+Φ's own spread of 0.071 between draws (finding 80). What keeps this task open
+is the other half of the Mission's guard: inequivalent chunks must sit at
+their behavioural distance, and Φ places some of them short, so the essence,
+following Φ, does too. Task 3 inherits whatever is left, since len=4 is held
+to len=2's distances. No run-to-run floor has been measured for these models,
+and each was trained once (METRICS.md, "A difference is only real against a
+measured floor").
 
-**Where it stands** (finding 80, at 3M steps — the rows seen of 1M steps of
-finding 67, the design whose Φ is read at one fixed set of states): every
-probed kind collapses against its near-miss — the folds at 0.13–0.29 against
-0.50–0.85, the rest at 0.05–0.14 — and the binding is exact. vp is 99.11%
-against finding 67's 99.56%, with outputs depending on three inputs ahead
-(91.4% against 88.0%). The essence decodes the two-instruction shift folds
-95–98% of the time and sits 0.097 from Φ's point on randomly drawn chunks,
-against Φ's own spread of 0.071 between draws. The aliasing control's
-essences sit 0.866 apart against a behavioural distance of 1.05, because Φ
-places it short. No run-to-run floor has been measured for these models, and
-each was trained once (METRICS.md, "A difference is only real against a
-measured floor"). Checkpoints at
-900k and 3M steps are in
-`runs/t2_len2_d512_b128_s3000000_dep4_vp12_pool16_dist1.0_anchor1.0_nb16_s256_alu_writers_chain010_degen025_aim050`
-(`ckpt_900k`, `ckpt_3m`).
-
-**Cost.** A T2 step takes about 15 ms on the GPU (about half of it Φ), so 3M
-steps take about 12½ hours; a T1 step about 6 ms. Data comes from 96 generator
-workers on a second machine (odin), which in steady state supply about 75 T2
-or 175 T1 batches a second against the 66 and 167 the steps use, with every
-core busy and the gigabit link to it near its limit of about 100 MB/s. A
-faster step needs cheaper generation and fewer bytes per batch, or generation
-on the training machine. The Python left in generating a batch is mostly
-drawing and aiming its input states (`datagen/anchor_states.py`,
-`datagen/aim.py`), about a quarter of a T2 batch's time.
-
-**Open on this line:**
-- **vp below finding 67's at equal rows seen** (99.11% against 99.56%). The
-  errors concentrate in outputs written by `ADDI` (96.2% exact), `XORI`
-  (97.0%) and `ORI` (97.9%).
-- **The folds collapse looser than their targets.** The shift folds sit at
-  0.23–0.29 equivalent, the essence still 0.24–0.29 from Φ's point there.
-  Fold-shaped chunks come only from the chunks the generator deliberately
-  builds that way (RISCV_DESIGN, "The behaviour anchor"); building more of
-  them is the lever if training alone does not close it. The randomly drawn
-  scoring corpus almost never holds them, so score folds explicitly.
+- **Φ places the aliasing control short.** `x + x` against `x + y` sits
+  0.84 apart in Φ against a behavioural distance of 1.05, with the essence
+  on Φ (0.866), while unrelated pairs at the same target distance are placed
+  on it; the shortfall concentrates in chunks holding immediate and shift
+  instructions (finding 80). Training on more immediate pairs moves it
+  further short (0.83, finding 85). Not investigated: whether Φ's relational
+  features tell one input read twice from two inputs, and how often the
+  neighbours' register edits produce such a pair. If those pairs turn out
+  to be rare in training, this is task 2's.
 - **Φ reads an immediate's bits.** At T1 every power-of-two gap reads
   0.59–0.67 whatever its size (`ADDI` by 512 against a target of 1.06), though
   the neighbours include powers of two. Next: magnitude features beside the
@@ -174,8 +163,41 @@ drawing and aiming its input states (`datagen/anchor_states.py`,
   rank correlation (`probes/threshold_grading.py`), against 0.619 for finding
   76's T1, which had neither vp on Φ nor the neighbours; not investigated.
 - **Attribution.** Finding 80's design differs from finding 79's in four ways
-  at once (neighbours, 256 states, Φ width, batch size); separate them if a
-  later result turns on one.
+  at once (neighbours, 256 states, Φ width, batch size); separate them if one
+  of the items above turns on one.
+
+### 2. Train the rare shapes
+
+The T2's remaining vp failures, and two loose results on the equivalence
+side, are chunk shapes the training data holds too few of. The lever is the
+data: reweighting the loss toward hard outputs fails because it amplifies the
+same rare rows (EXPERIMENT_LOG, "T2 faithfulness", finding 17), and accuracy
+on a rare shape tracks how many examples of it were seen, not their share
+(finding 30).
+
+- **vp is short of exact in three rare chunk shapes.** 85% of the 3M T2's
+  failures lie in pairs of immediate instructions neither of which reads the
+  other's result, split by whether the two share an opcode (22.8% of their
+  values wrong if they do, 2.7% if not), and in composed chunks, where the
+  second instruction reads the first's result (4.7%); together the three
+  hold 13.7% of the scored values (EXPERIMENT_LOG, "The behaviour anchor",
+  finding 82). Same-opcode pairs and composed chunks are learned given
+  enough examples of them (findings 83, 86). A corpus dense in same-opcode
+  pairs takes them to 8.1% wrong and vp to 99.35% in a 1M-step fine-tune,
+  still falling, while register-register pairs, scarce in it, get worse
+  (finding 85). Composed chunks track rows seen and have had no denser corpus
+  yet: a chain rate (`chain.rate`, the share of chunks built composed) of
+  0.25–0.35, the best range at a fixed budget in an earlier design (finding
+  30, scored at 8 fixed input states, so a starting point rather than a
+  result), is the next experiment; the current corpus uses 0.10. The anchor
+  slows the immediate pairs: without it the same dense corpus cuts
+  same-opcode failures 7× in 150k steps, but collapse loosens (finding 84).
+- **The folds collapse looser than their targets.** The shift folds sit at
+  0.23–0.29 equivalent, the essence still 0.24–0.29 from Φ's point there.
+  Fold-shaped chunks come only from the chunks the generator deliberately
+  builds that way (RISCV_DESIGN, "The behaviour anchor"); building more of
+  them is the lever if training alone does not close it. The randomly drawn
+  scoring corpus almost never holds them, so score folds explicitly.
 - **Subtract then negate evaluates at 56%.** `SUB t, a, b ; SUB t, x0, t` is
   collapsed (0.054), but the evaluator is exact on 56% of input states,
   handed the essence or Φ's point alike; its wrong answers are near misses,
@@ -183,17 +205,38 @@ drawing and aiming its input states (`datagen/anchor_states.py`,
   still learning a rare shape (finding 80, `probes/flip_and_alias.py`). The
   scoring corpus almost never holds it, so its vp does not show it; building
   more such chunks is the lever if training alone does not close it.
-- **Φ places the aliasing control short.** `x + x` against `x + y` sits
-  0.84 apart in Φ against a behavioural distance of 1.05, with the essence on Φ, while unrelated
-  pairs at the same target distance are placed on it; the shortfall
-  concentrates in chunks holding immediate and shift instructions (finding
-  80). Not investigated: whether Φ's relational features tell one input read
-  twice from two inputs, and how often the neighbours' register edits produce
-  such a pair.
 
-### 2. Carry len=2's collapse to len=4 (milestone 3)
+**Steering the mix from the training signal.** A config fixes the data's
+composition for the whole run, and at a fixed budget a denser shape buys its
+accuracy with exposure to the others. A controller could instead re-measure
+the failures by shape every so often and generate less of what is learned and
+more of what is not. Prior work: Teacher–Student Curriculum Learning
+(Matiisen et al., 2017), Automated Curriculum Learning (Graves et al., 2017),
+DoReMi (Xie et al., 2023), Online Data Mixing (Albalak et al., 2023),
+Prioritized Level Replay (Jiang et al., 2021, the closest: it tunes a
+procedural generator's settings). To settle:
 
-Task 1's configuration at len=4, held to the same guard: its aliasing control
+- drive on learning progress, not error level — a chunk whose T1 binding
+  disagrees with the oracle can never be satisfied, however long it trains;
+- the rarest error bucket (METRICS.md, "Reading the error budget") is about
+  one error per batch, so smooth heavily;
+- error is measured by chunk shape (finding 82), but the generator's knobs
+  are the opcode mix, the chain rate and the share of chunks given a repeated
+  opcode (`repeat`), so it needs a mapping or knobs per shape;
+- a shape the mix starves is forgotten: register-register pairs at 3.3% of
+  a corpus went from 0.15% to 0.25% wrong over a 1M-step fine-tune (finding
+  85), so every shape needs a floor share;
+- the pipeline runs one way behind a deep queue, so it needs a channel back
+  to the generator or one stream per bucket;
+- a run must record how its mix changed, and the cosine learning-rate schedule
+  assumes a fixed distribution.
+
+It has to beat the best fixed mix of shapes and steps on randomly drawn
+chunks.
+
+### 3. Carry len=2's collapse to len=4 (milestone 3)
+
+The current configuration (RISCV_DESIGN, "Collapse") at len=4, held to the same guard: its aliasing control
 and near-miss distances must not fall below the current model's at len=2.
 Before training:
 
@@ -229,7 +272,7 @@ Before training:
    how often len=4 training data contains each shape the probes build before
    training on it.
 
-### 3. Instructions that write no register are invisible to the essence
+### 4. Instructions that write no register are invisible to the essence
 
 Blocks milestone 4 — branches and stores are about a third of RV32I. Content
 reaches the essence only through a register write (`value[out] = res` is
@@ -246,7 +289,7 @@ instruction writing `x0` invisible, since a slot carrying its content would
 separate equivalent chunks. No value-prediction target for the PC exists
 (`out_pcs`); decide one only when branches are in scope.
 
-### 4. Give T1 a validity task
+### 5. Give T1 a validity task
 
 T1's essence length is meant to say whether its input is one complete, valid
 instruction — near 1 if so, near 0 for part of one, a piece spanning two,
@@ -260,7 +303,7 @@ invalid input. Every chunk T2 sees is valid, so this blocks only milestone 4.
 Invalid inputs come from `datagen/invalidity.py`, enabled by an
 `invalidity` block in the training-data definition (a file in `configs/`).
 
-### 5. Replace the structural scaffolding with a learned pass
+### 6. Replace the structural scaffolding with a learned pass
 
 The liveness pass and the colouring are fixed rules, to be replaced by a
 learned message pass over the same graph once collapse holds with them,
@@ -279,39 +322,8 @@ positions when a len=2 chunk has at most 4, and its output for 16 outputs when
 the chunk writes at most 2. Sizing both to the chunk length is the same math
 at a fraction of the cost; mixed precision (branch
 `experiment/bf16-autocast`) needs an equivalence check. Profile a step before
-building either. Task 2's order-free evaluator removes most of the input
+building either. Task 3's order-free evaluator removes most of the input
 layer anyway.
-
-### Steer the training mix from the training signal
-
-A config fixes the data's composition — the opcode mix, and the share of
-chunks built so the second instruction reads the first's result (its chain
-rate) — for the whole run, but at a fixed budget a higher chain rate buys
-accuracy on composed outputs with exposure to simple ones, and accuracy on
-composed outputs tracks how many composed chunks were seen, not their share
-(EXPERIMENT_LOG, "T2 faithfulness", finding 30). A controller could generate
-less of what is learned and more of what is not. The lever is the data:
-reweighting the loss toward hard outputs failed because it amplifies the same
-rare rows (finding 17). Prior work: Teacher–Student Curriculum Learning
-(Matiisen et al., 2017), Automated Curriculum Learning (Graves et al., 2017),
-DoReMi (Xie et al., 2023), Online Data Mixing (Albalak et al., 2023),
-Prioritized Level Replay (Jiang et al., 2021, the closest: it tunes a
-procedural generator's settings). To settle:
-
-- drive on learning progress, not error level — a chunk whose T1 binding
-  disagrees with the oracle can never be satisfied, however long it trains;
-- the rarest error bucket (METRICS.md, "Reading the error budget") is about
-  one error per batch, so smooth heavily;
-- error is measured by sources, immediate and depth, but the generator's
-  knobs are the opcode mix and the chain rate, so it needs a mapping or new
-  knobs;
-- the pipeline runs one way behind a deep queue, so it needs a channel back
-  to the generator or one stream per bucket;
-- a run must record how its mix changed, and the cosine learning-rate schedule
-  assumes a fixed distribution.
-
-It has to beat the best fixed (chain rate, steps) pair on randomly drawn
-chunks.
 
 ### A smaller evaluator at T2
 

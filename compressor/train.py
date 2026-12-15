@@ -1595,7 +1595,7 @@ class TrainBatchPrefetcher:
 
     # Deep enough to ride out the multinode stream's lulls: at 4 batches, a gap
     # of tens of ms in delivery idled the GPU; 128 does not.
-    def __init__(self, batch_iter, pack, maxsize=128, n_workers=4):
+    def __init__(self, batch_iter, pack, maxsize=128, n_workers=8):
         import multiprocessing as mp
         ctx = mp.get_context('spawn')
         depth = max(1, maxsize // n_workers)

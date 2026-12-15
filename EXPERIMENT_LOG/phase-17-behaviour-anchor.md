@@ -27,7 +27,16 @@ current design (80) each row brings 16 neighbours only Φ sees and Φ reads 256
 states; a T2 trained to 3M steps collapses every probed class and decodes
 the shift folds, at 99.11% vp against the fixed-record Φ's 99.56% at equal
 rows seen (three-input outputs 91.4% against 88.0%), and the negation flip
-decodes at 56%.
+decodes at 56%. Its remaining vp failures lie mostly in three rare chunk
+shapes (82): independent immediate pairs, worst where the two share an
+opcode, whose immediates reach the written slots exactly and which the
+model's pool and evaluator forms learn given enough examples (83); and
+composed chunks, failing as the evaluator's addition through a composed
+value, with accuracy that tracks rows seen (86). Fine-tuning on a corpus
+dense in same-opcode pairs cuts their failures 2.8× in 1M steps with the
+anchor on, to 99.35% vp; with the anchor off they fall 7× in 150k steps, at
+a cost in collapse (84, 85). Φ trained alone at width 256 was not converged
+enough to show whether width limits it (81).
 
 ## Findings
 
@@ -565,3 +574,176 @@ pairs):
 
 One seed; four changes at once against finding 79 (neighbours, 256 states,
 Φ width, batch size).
+
+**81. Φ trained alone at widths 64 and 256 for 100k steps is too far from
+converged to say whether width limits it.** Two Φs, one with finding 80's
+64-wide relational layer and one with four such layers side by side (256
+wide), each with its own fresh twelve-layer evaluator, trained on identical
+batches by Φ's own losses only (the distance regression over batch pairs and
+neighbours, and vp from Φ's point), the evaluator's input colours from finding
+80's frozen 3M T2; 100k steps, learning rate 1.73·10⁻⁴ with a 3k-step warmup
+and cosine decay. Scored on 384 chunks per kind, Φ averaged over 4 draws of
+256 states; "exact" is the fraction of (chunk, state) pairs with every output
+exact:
+
+| chunks | exact, 64 wide | exact, 256 wide | finding 80's Φ |
+|---|---|---|---|
+| two independent immediate instructions | 4.2% | 6.5% | 72% |
+| an immediate instruction beside a register-register one | 43% | 51% | ≈100% |
+| one immediate instruction | 90% | 98.6% | ≈100% |
+
+Both Φs sit about 0.63 from themselves between two draws of states, against
+0.13–0.18 for finding 80's Φ on the same chunks. The wider Φ is better on
+every kind of chunk rather than on two-immediate chunks in particular. One
+seed; scratch scripts, not in the tree.
+
+**82. At 3M steps, 85% of finding 80's vp failures lie in three chunk shapes
+holding 13.7% of the scored values.** Every (row, output, state) value of
+`runs/eval/t2_heldout64_len2.rvt` (100 batches, 4,831,360 values; finding
+80's 3M checkpoint, 42,864 wrong), bucketed by the chunk's shape. *Composed*:
+the second instruction reads the first's result. Otherwise *independent*, by
+the two instructions' kinds — I an immediate ALU instruction (`ADDI`,
+`SLTI`, `SLTIU`, `XORI`, `ORI`, `ANDI`), S a shift by an immediate, R
+register-register — with two I instructions split by whether they share an
+opcode; *same destination*: both write one register:
+
+| shape | share of values | wrong | share of failures |
+|---|---|---|---|
+| independent II, same opcode | 1.42% | 22.8% | 36.5% |
+| composed | 4.91% | 4.7% | 26.1% |
+| independent II, different opcodes | 7.35% | 2.7% | 22.4% |
+| independent IR | 31.16% | 0.22% | 7.7% |
+| independent RR | 27.41% | 0.15% | 4.5% |
+| independent IS | 8.61% | 0.26% | 2.5% |
+| independent RS, SS; same destination | 19.13% | ≤ 0.07% | 0.3% |
+
+In the training corpus (`instr_alu_writers_chain010_degen025_aim050_nb16.json`)
+independent same-opcode immediate pairs are 2.24% of chunks (`ADDI` with
+`ADDI` 0.47%), different-opcode ones 5.21%, composed chunks 13.2%; over 3M
+steps of 128 rows that is about 8.6M same-opcode pairs.
+
+**83. Two same-opcode immediates reach the written slots exactly, and the
+model's own pool and evaluator forms can use them; the trained model does
+not.** On independent pairs of one opcode, finding 80's 3M evaluator, handed
+the essence, gets every output exact on 51% (`ADDI`), 55% (`XORI`), 66%
+(`ORI`) and 63% (`ANDI`) of (chunk, state) pairs, against 79–98% for pairs
+of two different opcodes. The failures are whole chunks (`ADDI` with `ADDI`:
+32% of chunks exact at every state, 34% at none), a wrong answer's median
+distance is 2–3 bits from the right outputs and 4–9 from those of the other
+pairing of immediates with inputs, and handing the evaluator the two inputs in the opposite order
+turns no failing chunk exact. Two such inputs tie on colour, which sees only
+the wiring, and their canonical order then comes from comparing the
+fingerprints as little-endian bytes (`_key`, `datagen/roles.py`), in effect
+a hash of the immediates: the instruction with the smaller immediate comes
+first in 50.5% of `ADDI` pairs.
+
+Stage by stage, with every readout a twelve-layer residual network of the vp
+head's form trained fresh on frozen features of the 3M model (Adam,
+learning rate 3·10⁻⁴, one-cycle schedule), scored on held-out chunks; "both
+exact" is the fraction of chunks with both 12-bit immediates read exactly,
+matched to the two immediates in the cheaper order unless an order is named:
+
+| features read | trained on | same opcode | different opcodes |
+|---|---|---|---|
+| the essence | 2M two-immediate chunks, 20 passes | 83.7% (`XORI` 78.8%, `ANDI` 82.3%, `ORI` 85.6%, `ADDI` 87.8%) | 99.92% |
+| each written slot alone, its own immediate | 1M chunks, 20 passes | 99.99% | 100.00% |
+| the written slots through a fresh pool of the model's form | 1M chunks, 20 passes | 99.87% | 99.95% |
+| the same pool after a self-attention layer between the slots | 1M chunks, 20 passes | 99.71% | 99.82% |
+| the slots through a fresh pool, same-opcode chunks only, in the canonical input order / numeric (big-endian) order / unordered | 1M chunks, 20 passes | 99.87% / 99.89% / 99.95% | — |
+
+From the essence a single immediate instruction's immediate reads 99.99%.
+The slots are the pool's input, each written register's value plus its
+self-colour term (`_project_touched`, `compressor/model.py`). On the value
+task itself — a fresh pool of the model's form and a fresh twelve-layer
+evaluator on those frozen slots, same-opcode chunks only, each step drawing
+fresh 32-bit input values in the canonical order and predicting both outputs
+exactly, 2,048 chunks per step — every output is exact on 71% of held-out
+(chunk, input values) cases at 4.9k steps, 95.6% at 9.8k, 99.46% at 49k and
+99.80% at 98k: about 200M same-opcode examples, against the 8.6M finding 82
+counts in the 3M run. Φ is not specific to these chunks: changing one
+immediate moves Φ about as far short of its target on same-opcode pairs as
+on different-opcode ones (by 16: 0.52 against 0.46, target 0.87), and a
+readout of the immediates from Φ's point, trained on 393k chunks, reads 51%
+of same-opcode pairs and 91% of different-opcode ones against 64% and 98%
+from the essence of the same chunks. Scratch scripts, not in the tree.
+
+**84. Fine-tuned 150k steps from the 3M T2: denser same-opcode data and
+switching off the anchor each move same-opcode pairs a little; both together
+cut their failures 7×, at a cost in collapse.** Every arm starts from
+finding 80's 3M weights with a fresh optimizer, learning rate 5·10⁻⁵, 5k
+warmup steps and cosine decay over 150k, 128 rows per batch, generator seed
+5100000, otherwise finding 80's settings. The corpora: the 3M run's; the
+same with `repeat: {rate: 0.5}`, which gives that fraction of chunks a later
+instruction with an earlier one's opcode where the two share a format,
+registers and immediate kept (`repeat_group`, `datagen/generate.py`), raising
+same-opcode immediate pairs from 2.24% to 4.69% of chunks; and the *dense*
+corpus,
+`configs/instr_alu_writers_chain010_degen025_aim050_nb16_imm080_repeat060.json`
+(immediate instructions 0.8 of the opcode mix, `repeat` 0.6): same-opcode
+pairs 17.4%, different-opcode 7.1%, composed 12.9% (13.2% in the 3M run's),
+register-register pairs 3.3%. *Anchor off* is `--anchor-weight 0`, which
+removes three things at once (`compressor/train.py`, the loss assembly in
+`train_compressor`): the anchor's pull, the evaluator's decoding of Φ's
+point, and the distance regression on Φ, which then grades the essence. *Φ's
+vp off* weights the evaluator's decoding of Φ's point by 0 and keeps the
+other two (a trainer weight, not kept in the tree). Per-shape columns are
+finding 82's buckets (% wrong); the last two are finding 80's commutative
+swap on a shared operand and aliasing control:
+
+| arm | same opcode | different opcodes | composed | RR | vp exact | shared-operand swap | aliasing |
+|---|---|---|---|---|---|---|---|
+| finding 80, 3M | 22.8 | 2.7 | 4.7 | 0.15 | 99.11% | 0.090 | 0.866 |
+| control: the 3M run's corpus | — | — | — | — | 99.10% | 0.091 | 0.866 |
+| `repeat` 0.5 | 21.6 | 3.2 | 4.8 | 0.16 | 99.09% | 0.100 | 0.865 |
+| dense | 16.9 | 2.7 | 4.9 | 0.21 | 99.17% | 0.099 | 0.833 |
+| dense, Φ's vp off | 13.6 | 2.2 | 4.9 | 0.20 | 99.29% | 0.099 | 0.834 |
+| anchor off | 17.0 | 1.4 | 4.6 | 0.14 | 99.34% | 0.241 | 0.825 |
+| dense, anchor off | 3.1 | 2.1 | 4.9 | 0.24 | 99.44% | 0.244 | 0.846 |
+
+(`probes/frame_scorecard.py` and the per-shape breakdown on
+`runs/eval/t2_heldout64_len2.rvt`; the control's evaluator on same-opcode
+pairs moved from 57.4% to 57.6% of (chunk, state) pairs exact, its per-shape
+breakdown not run.) Composed chunks hold at 4.6–4.9% in every arm; no arm
+added composed examples. 150k steps add about 2.5M composed rows to the
+roughly 51M the 3M run saw, and Φ's vp off runs too briefly from weights
+trained with it for Φ to drift from what the evaluator reads, the failure
+finding 78 measured. One seed; runs `runs/ft150k_from3m_*`.
+
+**85. The dense corpus with the anchor on, fine-tuned 1M steps: same-opcode
+failures fall 2.8× and keep falling; register-register pairs, scarce in that
+corpus, get worse.** Finding 84's dense arm at 1M steps (cosine over 1M, all
+else equal; `runs/ft1m_from3m_anchor1.0_imm080_repeat060`, checkpoints in
+`ckpt_250k`, `ckpt_500k`, `ckpt_750k`), finding 82's buckets (% wrong):
+
+| | 3M start | 250k | 500k | 750k | 1M |
+|---|---|---|---|---|---|
+| same opcode | 22.8 | 16.1 | 12.2 | 9.2 | 8.1 |
+| different opcodes | 2.7 | 3.2 | 2.8 | 2.2 | 2.0 |
+| composed | 4.7 | 5.7 | 5.4 | 5.0 | 4.9 |
+| RR | 0.15 | 0.38 | 0.35 | 0.27 | 0.25 |
+| vp exact | 99.11% | 99.01% | 99.16% | 99.29% | 99.35% |
+| outputs depending on 3 inputs | 91.4% | 88.7% | 88.8% | 89.5% | 89.7% |
+| shared-operand swap / aliasing | 0.090 / 0.866 | 0.107 / 0.826 | 0.111 / 0.827 | 0.108 / 0.828 | 0.108 / 0.829 |
+
+Same-opcode pairs show no floor at 8.1% within the run; the slowing in its
+last quarter coincides with the learning rate's decay to 10⁻⁶. One seed.
+
+**86. Composed chunks fail as the evaluator's addition through a composed
+value, the shape findings 21, 26 and 34 measured, and their accuracy tracks
+rows seen.** On 30 batches of the held-out corpus, finding 85's 1M model
+gets 3,726 of 66,048 composed-chunk values wrong (5.6%), checked against a
+reference execution that agreed with every target. Nearly all are the second
+instruction's output: wrong 39% of the time when `SUB` writes it, 23% for
+`ADD` (together 41% of the failures), 10–16% for shifts and 33% for `XORI`,
+which adds nothing itself and inherits an error in the intermediate; the
+first instruction's own outputs barely fail. For an adding writer the rate
+rises with the final addition's longest carry chain — 15% under 4 bits, about
+50% at 4–23 bits. A wrong value has a median of 2 bits wrong (41% exactly
+one, 70% at most three), leaning toward the low bits, and 94% of wrong
+values match no other assignment of the chunk's input values to its input
+registers. Outputs depending on three inputs track rows seen across this
+line and its predecessors: 81.2% at 115M rows (finding 80's 900k), 88.0% and
+91.4% at 384M (finding 67's 1M, finding 80's 3M), and 96.1% at 1.15B
+(finding 61's 3M, a phase 16 model, 384 rows per batch, a corpus with
+partner rows whose composed share was not measured). Scratch script, not in
+the tree.

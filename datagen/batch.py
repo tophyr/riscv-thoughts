@@ -30,7 +30,7 @@ from .compare import (
     n_positions, native, pair_distance, placements, precompute_chunk, witness_states,
 )
 from .generate import (
-    chain_group, collect_groups, degenerate_chunk, degenerate_operands,
+    chain_group, repeat_group, collect_groups, degenerate_chunk, degenerate_operands,
     random_instruction,
 )
 
@@ -717,7 +717,7 @@ def _yield_random_instructions(rng, opcode_table=None, dest_regs=None):
 
 
 def generate_chunks(rule, rng, *, opcode_table=None, dest_regs=None,
-                    chain_rate=0.0, degenerate_rate=0.0):
+                    chain_rate=0.0, degenerate_rate=0.0, repeat_rate=0.0):
     """Yield Chunk objects (all valid) from a random-instruction stream
     grouped by `rule`.
 
@@ -728,7 +728,8 @@ def generate_chunks(rule, rng, *, opcode_table=None, dest_regs=None,
     holds either way. degenerate_rate gives that fraction of instructions
     one degenerate operand (`degenerate_operands`) and, after chaining, that
     fraction of chunks one instruction tied to an earlier one
-    (`degenerate_chunk`).
+    (`degenerate_chunk`). repeat_rate gives that fraction of chunks a later
+    instruction with an earlier one's opcode (`repeat_group`).
     """
     instr_iter = _yield_random_instructions(rng, opcode_table=opcode_table,
                                             dest_regs=dest_regs)
@@ -738,6 +739,8 @@ def generate_chunks(rule, rng, *, opcode_table=None, dest_regs=None,
     for group in collect_groups(instr_iter, rule):
         if chain_rate > 0 and rng.random() < chain_rate:
             group = chain_group(group, rng)
+        if repeat_rate > 0 and rng.random() < repeat_rate:
+            group = repeat_group(group, rng)
         if degenerate_rate > 0 and rng.random() < degenerate_rate:
             group = degenerate_chunk(group, rng)
         yield _make_valid_chunk(group)

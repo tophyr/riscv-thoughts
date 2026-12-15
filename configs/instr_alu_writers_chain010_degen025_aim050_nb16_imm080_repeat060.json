@@ -1,0 +1,20 @@
+{
+  "R_ALU": 0.2,
+  "I_ALU": 0.8,
+  "exclude_x0_dest": true,
+  "chain": {
+    "rate": 0.1
+  },
+  "degenerate": {
+    "rate": 0.25
+  },
+  "aim": {
+    "fraction": 0.5
+  },
+  "neighbours": {
+    "count": 16
+  },
+  "repeat": {
+    "rate": 0.6
+  }
+}

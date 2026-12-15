@@ -306,6 +306,41 @@ def test_chain_group_leaves_a_single_instruction_alone():
     assert chain_group(g, rng) == g
 
 
+def test_repeat_group_copies_an_earlier_opcode_within_one_format():
+    import numpy as np
+    from datagen.generate import repeat_group
+    from emulator import Instruction
+    rng = np.random.default_rng(0)
+    g = [Instruction('XORI', 6, 3, 100), Instruction('ADDI', 9, 4, 25)]
+    out = repeat_group(g, rng)
+    assert out[0] == g[0]
+    assert (out[1].opcode, out[1].args) == ('XORI', (9, 4, 25))   # registers and immediate kept
+    g = [Instruction('ADD', 6, 3, 5), Instruction('SUB', 9, 4, 7)]
+    r = repeat_group(g, rng)[1]
+    assert (r.opcode, r.args) == ('ADD', (9, 4, 7))
+
+
+def test_repeat_group_leaves_mixed_formats_and_single_instructions_alone():
+    import numpy as np
+    from datagen.generate import repeat_group
+    from emulator import Instruction
+    rng = np.random.default_rng(0)
+    for g in ([Instruction('ADD', 6, 3, 5), Instruction('ADDI', 9, 4, 25)],
+              [Instruction('ADDI', 6, 3, 5), Instruction('SLLI', 9, 4, 3)],
+              [Instruction('ADDI', 6, 3, 100)]):
+        assert repeat_group(g, rng) == g
+
+
+def test_repeat_block_is_validated():
+    import pytest
+    from datagen.generate import validate_distribution
+    base = {'R_ALU': 0.55, 'I_ALU': 0.45}
+    validate_distribution({**base, 'repeat': {'rate': 0.6}})
+    for bad in ({'rate': 1.5}, {'rate': 0.5, 'x': 1}, 0.5):
+        with pytest.raises(ValueError):
+            validate_distribution({**base, 'repeat': bad})
+
+
 def test_chain_rate_raises_composed_density_without_moving_opcodes():
     """Chaining raises dataflow composition and leaves the opcode mix alone."""
     import itertools

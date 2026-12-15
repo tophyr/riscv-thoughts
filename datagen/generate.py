@@ -151,7 +151,7 @@ _CATEGORY_OPS = {
 }
 
 _CONFIG_EXTRA_KEYS = {'invalidity', 'exclude_x0_dest', 'chain', 'aim',
-                      'degenerate', 'neighbours'}
+                      'degenerate', 'neighbours', 'repeat'}
 _AIM_KEYS = {'fraction'}
 _CHAIN_KEYS = {'rate'}
 _INVALIDITY_KEYS = {'rate', 'types'}
@@ -191,6 +191,10 @@ def validate_distribution(dist):
         if 'rate' in ch and not (0 <= ch['rate'] <= 1):
             raise ValueError(
                 f"chain.rate must be in [0,1], got {ch['rate']}")
+    if 'repeat' in dist:
+        rp = dist['repeat']
+        if not isinstance(rp, dict) or set(rp) - {'rate'} or not 0 <= rp.get('rate', 0.0) <= 1:
+            raise ValueError("'repeat' must be {'rate': float in [0,1]}")
     if 'degenerate' in dist:
         dg = dist['degenerate']
         if not isinstance(dg, dict) or set(dg) - {'rate'}:
@@ -1037,6 +1041,22 @@ def neighbour_edits(group, rng, k):
             a[p] = int(pool[int(rng.integers(len(pool)))])
         g[i] = Instruction(op, *a)
         out.append(g)
+    return out
+
+
+def repeat_group(group, rng):
+    """`group` with one later instruction given an earlier one's opcode, when
+    the two share a format; registers and immediate are kept. Two independent
+    instructions of one opcode tie on every structural colour, so only their
+    constants tell their results apart, and independent draws rarely make them."""
+    if len(group) < 2:
+        return group
+    out = list(group)
+    k = int(rng.integers(1, len(out)))
+    j = int(rng.integers(0, k))
+    a, b = out[j].opcode, out[k].opcode
+    if (a in R_TYPE or a in I_TYPE) and (b in R_TYPE or b in I_TYPE) and _format(a) == _format(b):
+        out[k] = Instruction(a, *out[k].args)
     return out
 
 

@@ -200,6 +200,7 @@ def _build_batches_iter(cfg, seed):
         rule, rng, opcode_table=opcode_table, dest_regs=dest_regs,
         chain_rate=chain_rate,
         degenerate_rate=dist.get('degenerate', {}).get('rate', 0.0),
+        repeat_rate=dist.get('repeat', {}).get('rate', 0.0),
     )
     return collect_into_batches(
         chunks_iter,
